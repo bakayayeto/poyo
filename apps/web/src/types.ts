@@ -1,0 +1,66 @@
+export type PeerStatus = 'waiting' | 'connecting' | 'connected';
+
+export type SignalingMode = 'ws' | 'local';
+
+export type TransferDirection = 'out' | 'in';
+
+export type TransferStatus = 'queued' | 'transferring' | 'complete' | 'error';
+
+export interface FileTransferItem {
+  id: string;
+  index: number;
+  name: string;
+  size: number;
+  mimeType: string;
+  direction: TransferDirection;
+  status: TransferStatus;
+  percent: number;
+  bytesTransferred: number;
+  speedMbps: number;
+  downloadUrl?: string;
+  error?: string;
+}
+
+export interface NoteRecord {
+  id: string;
+  text: string;
+  createdAt: number;
+  pinned: boolean;
+}
+
+export interface NoteItem extends NoteRecord {
+  sender: 'you' | 'peer';
+}
+
+export interface FileMetaPayload {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  totalChunks: number;
+}
+
+export type NotesAppMessage =
+  | { type: 'note-add'; note: NoteRecord }
+  | { type: 'note-pin'; id: string; pinned: boolean }
+  | { type: 'note-delete'; id: string }
+  | { type: 'notes-sync'; notes: NoteRecord[] }
+  | { type: 'file-meta'; meta: FileMetaPayload }
+  | { type: 'file-complete'; id: string };
+
+export type NotesWireMessage =
+  | { type: 'hello'; supportsCrypto: boolean }
+  | { type: 'e2e-key'; key: string }
+  | { type: 'e2e-ready' }
+  | { type: 'enc'; iv: string; data: string }
+  | NotesAppMessage;
+
+export interface SignalingMessage {
+  type: 'join' | 'joined' | 'peer-joined' | 'peer-left' | 'offer' | 'answer' | 'ice-candidate' | 'leave';
+  roomId: string;
+  peerId?: string;
+  targetId?: string;
+  peers?: string[];
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+}

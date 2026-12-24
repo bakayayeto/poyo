@@ -1,0 +1,118 @@
+import { useState, type FormEvent } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
+import { buildRoomUrl, generateRoomCode, normalizeRoomCode } from '../utils/format';
+
+interface LandingGateProps {
+  initialRoomCode: string;
+  onEnterRoom: (roomCode: string) => void;
+}
+
+export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) {
+  const [roomCode, setRoomCode] = useState<string>(initialRoomCode);
+  const [showQr, setShowQr] = useState<boolean>(false);
+
+  const normalized = normalizeRoomCode(roomCode);
+  const canEnter = normalized.length >= 2;
+  const shareUrl = canEnter ? buildRoomUrl(normalized) : '';
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!canEnter) return;
+    onEnterRoom(normalized);
+  };
+
+  const handleRegenerate = () => {
+    setRoomCode(generateRoomCode());
+  };
+
+  return (
+    <div className="min-h-dvh flex flex-col bg-[#fcfcfb] text-[#141413]">
+      {/* Top monograph header band */}
+      <header className="border-b border-[#141413] px-6 py-6 md:px-10 md:py-8">
+        <h1 className="wordmark font-medium lowercase select-none">poyo</h1>
+        <p className="mt-3 font-mono text-xs tracking-tight text-[#6b6b66]">
+          p2p file &amp; note transfer
+        </p>
+      </header>
+
+      {/* Center architectural pairing block */}
+      <main className="flex-1 flex items-center justify-center px-6 py-12 md:px-10">
+        <form onSubmit={handleSubmit} className="w-full max-w-md">
+          <div className="flex items-baseline justify-between mb-3">
+            <label
+              htmlFor="poyo-room-code"
+              className="font-mono text-xs text-[#6b6b66] uppercase tracking-wider"
+            >
+              room code
+            </label>
+            <div className="flex items-center gap-4 font-mono text-xs">
+              <button
+                type="button"
+                onClick={handleRegenerate}
+                className="text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+              >
+                new
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowQr((prev) => !prev)}
+                disabled={!canEnter}
+                className="text-[#141413] underline underline-offset-4 cursor-pointer disabled:opacity-40"
+              >
+                {showQr ? 'hide qr' : 'show qr'}
+              </button>
+            </div>
+          </div>
+
+          <input
+            id="poyo-room-code"
+            type="text"
+            value={roomCode}
+            onChange={(e) => setRoomCode(normalizeRoomCode(e.target.value))}
+            placeholder="PY-42"
+            autoComplete="off"
+            autoCapitalize="characters"
+            spellCheck={false}
+            className="w-full bg-transparent border-0 border-b border-[#141413] pb-3 font-mono text-3xl md:text-4xl tracking-[0.06em] tabular text-[#141413] placeholder:text-[#6b6b66]/40 focus:outline-none"
+          />
+
+          {showQr && canEnter && (
+            <div className="mt-6 pt-6 border-t border-[rgba(20,20,19,0.2)] flex items-start gap-6">
+              <div className="border border-[#141413] p-2 bg-[#fcfcfb] shrink-0">
+                <QRCodeSVG
+                  value={shareUrl}
+                  size={148}
+                  bgColor="#fcfcfb"
+                  fgColor="#141413"
+                  level="M"
+                />
+              </div>
+              <div className="font-mono text-xs text-[#6b6b66] leading-relaxed">
+                <p className="text-[#141413] mb-1">scan to pair</p>
+                <p>opens room {normalized} directly on phone or tablet.</p>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-8">
+            <button
+              type="submit"
+              disabled={!canEnter}
+              className="w-full h-12 px-6 bg-[#141413] text-[#fcfcfb] font-mono text-sm tracking-tight flex items-center justify-between cursor-pointer hover:bg-[#141413]/90 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span>enter room</span>
+              <span aria-hidden="true">→</span>
+            </button>
+          </div>
+        </form>
+      </main>
+
+      {/* Subtle footer hairline */}
+      <footer className="border-t border-[#141413] px-6 py-4 md:px-10">
+        <p className="font-mono text-[11px] text-[#6b6b66] tracking-tight">
+          webrtc encrypted · direct peer-to-peer · no cloud storage
+        </p>
+      </footer>
+    </div>
+  );
+}

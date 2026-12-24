@@ -1,0 +1,14 @@
+{
+  "name": "poyo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace=apps/web run dev",
+    "dev:signaling": "npm --workspace=apps/signaling run start",
+    "build": "npm --workspace=apps/web run build",
+    "typecheck": "npm --workspace=apps/web run typecheck"
+  }
+}

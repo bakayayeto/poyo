@@ -1,29 +1,53 @@
 import { useEffect, useState } from 'react';
 import type { FileTransferItem } from '../types';
-import { formatBytes } from '../utils/format';
+import { formatBytes, formatIndex } from '../utils/format';
 import { DeviceIcon } from './DeviceIcon';
 
+export interface PreviewEntry {
+  item: FileTransferItem;
+  kind: 'image' | 'video';
+}
+
 interface MediaPreviewModalProps {
-  item: FileTransferItem | null;
-  kind: 'image' | 'video' | null;
+  entries: PreviewEntry[];
+  activeIndex: number;
+  onChangeIndex: (nextIndex: number) => void;
   onClose: () => void;
 }
 
-export function MediaPreviewModal({ item, kind, onClose }: MediaPreviewModalProps) {
+export function MediaPreviewModal({
+  entries,
+  activeIndex,
+  onChangeIndex,
+  onClose,
+}: MediaPreviewModalProps) {
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(null);
+
+  const current = activeIndex >= 0 && activeIndex < entries.length ? entries[activeIndex] : null;
+  const hasMultiple = entries.length > 1;
 
   useEffect(() => {
     setDimensions(null);
-    if (!item) return;
+    if (!current) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'ArrowLeft' && hasMultiple) {
+        e.preventDefault();
+        onChangeIndex((activeIndex - 1 + entries.length) % entries.length);
+      } else if (e.key === 'ArrowRight' && hasMultiple) {
+        e.preventDefault();
+        onChangeIndex((activeIndex + 1) % entries.length);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [item, onClose]);
+  }, [current, activeIndex, entries.length, hasMultiple, onChangeIndex, onClose]);
 
-  if (!item || !kind || !item.downloadUrl) return null;
+  if (!current || !current.item.downloadUrl) return null;
+
+  const { item, kind } = current;
 
   return (
     <div
@@ -39,6 +63,11 @@ export function MediaPreviewModal({ item, kind, onClose }: MediaPreviewModalProp
         {/* Top Metadata Strip */}
         <div className="h-12 shrink-0 px-4 md:px-6 border-b border-[#141413] flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
+            {hasMultiple && (
+              <span className="font-mono text-[11px] tabular text-[#6b6b66] shrink-0">
+                {formatIndex(activeIndex + 1)}/{formatIndex(entries.length)}
+              </span>
+            )}
             <DeviceIcon device={item.device} />
             <span className="text-sm text-[#141413] truncate" title={item.name}>
               {item.name}
@@ -49,7 +78,7 @@ export function MediaPreviewModal({ item, kind, onClose }: MediaPreviewModalProp
             </span>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
             <a
               href={item.downloadUrl}
               download={item.name}
@@ -73,6 +102,7 @@ export function MediaPreviewModal({ item, kind, onClose }: MediaPreviewModalProp
         <div className="flex-1 min-h-0 flex items-center justify-center bg-[#141413] p-2 md:p-4 overflow-auto">
           {kind === 'image' ? (
             <img
+              key={item.id}
               src={item.downloadUrl}
               alt={item.name}
               onLoad={(e) => {
@@ -85,6 +115,7 @@ export function MediaPreviewModal({ item, kind, onClose }: MediaPreviewModalProp
             />
           ) : (
             <video
+              key={item.id}
               src={item.downloadUrl}
               controls
               autoPlay
@@ -100,13 +131,35 @@ export function MediaPreviewModal({ item, kind, onClose }: MediaPreviewModalProp
           )}
         </div>
 
-        {/* Bottom Hairline Bar */}
+        {/* Bottom Hairline Bar with Prev/Next Navigation */}
         <div className="h-10 shrink-0 px-4 md:px-6 border-t border-[#141413] flex items-center justify-between font-mono text-[11px] tabular text-[#6b6b66]">
           <span>
             original quality · {formatBytes(item.size)}
             {dimensions ? ` · ${dimensions.w}×${dimensions.h} px` : ''}
           </span>
-          <span className="hidden sm:inline">esc to close</span>
+
+          {hasMultiple ? (
+            <div className="flex items-center gap-4 text-[#141413]">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeIndex((activeIndex - 1 + entries.length) % entries.length)
+                }
+                className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
+              >
+                ← prev
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeIndex((activeIndex + 1) % entries.length)}
+                className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
+              >
+                next →
+              </button>
+            </div>
+          ) : (
+            <span className="hidden sm:inline">esc to close</span>
+          )}
         </div>
       </div>
     </div>

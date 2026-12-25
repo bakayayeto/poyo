@@ -23,6 +23,7 @@ import {
 } from '../utils/storage';
 import { AmbientToggle } from './AmbientToggle';
 import { ArchitecturalField } from './ArchitecturalField';
+import { ContactModal } from './ContactModal';
 import { DriveModal } from './DriveModal';
 import { InstallModal } from './InstallModal';
 import { PeerSignalDiagram } from './PeerSignalDiagram';
@@ -41,6 +42,7 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
   const [showQr, setShowQr] = useState<boolean>(false);
   const [installOpen, setInstallOpen] = useState<boolean>(false);
   const [driveOpen, setDriveOpen] = useState<boolean>(false);
+  const [contactOpen, setContactOpen] = useState<boolean>(false);
   const [driveConnected, setDriveConnected] = useState<boolean>(() => isDriveConnected());
   const [driveHintReconnect, setDriveHintReconnect] = useState<boolean>(
     () => !isDriveConnected() && wasDriveConnectedPreviously()
@@ -434,6 +436,16 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
         <div className="flex items-center gap-4">
           <button
             type="button"
+            onClick={() => {
+              poyoSound.playHoverBlip();
+              setContactOpen(true);
+            }}
+            className="font-mono text-[11px] text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+          >
+            contact
+          </button>
+          <button
+            type="button"
             onClick={refreshApp}
             disabled={isRefreshing}
             title="Check for updates and refresh"
@@ -459,6 +471,7 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
         onClose={() => setDriveOpen(false)}
         onSyncNow={() => setSyncNonce((n) => n + 1)}
       />
+      <ContactModal open={contactOpen} onClose={() => setContactOpen(false)} />
     </div>
   );
 }

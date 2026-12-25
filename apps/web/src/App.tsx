@@ -5,19 +5,59 @@ import {
   wasDriveConnectedPreviously,
 } from './cloud/googleDrive';
 import { LandingGate } from './components/LandingGate';
+import { WidgetView } from './components/WidgetView';
 import { Workspace } from './components/Workspace';
 import { generateRoomCode, normalizeRoomCode } from './utils/format';
+import { loadSavedRooms } from './utils/storage';
 
-function getRoomFromUrl(): string | null {
+interface LaunchIntent {
+  room: string | null;
+  widget: boolean;
+  sharedDraft: string;
+}
+
+function parseLaunchIntent(): LaunchIntent {
   const params = new URLSearchParams(window.location.search);
-  const raw = params.get('room');
-  if (!raw) return null;
-  const normalized = normalizeRoomCode(raw);
-  return normalized.length >= 2 ? normalized : null;
+  const rawRoom = params.get('room');
+  const normalizedRoom = rawRoom ? normalizeRoomCode(rawRoom) : '';
+  const action = params.get('action');
+  const widget = params.get('widget') === '1';
+
+  const sharedParts = [
+    params.get('shared_title')?.trim(),
+    params.get('shared_text')?.trim(),
+    params.get('shared_url')?.trim(),
+  ].filter((v): v is string => Boolean(v));
+  const sharedDraft = Array.from(new Set(sharedParts)).join('\n');
+
+  const lastSaved = loadSavedRooms()[0]?.roomCode ?? null;
+
+  if (normalizedRoom.length >= 2) {
+    return { room: normalizedRoom, widget, sharedDraft };
+  }
+
+  if (widget) {
+    return { room: lastSaved ?? generateRoomCode(), widget: true, sharedDraft };
+  }
+
+  if (action === 'last' || sharedDraft) {
+    return { room: lastSaved ?? generateRoomCode(), widget: false, sharedDraft };
+  }
+
+  if (action === 'new') {
+    return { room: generateRoomCode(), widget: false, sharedDraft: '' };
+  }
+
+  return { room: null, widget: false, sharedDraft: '' };
 }
 
 function updateUrlRoom(roomCode: string | null): void {
   const url = new URL(window.location.href);
+  url.searchParams.delete('widget');
+  url.searchParams.delete('action');
+  url.searchParams.delete('shared_title');
+  url.searchParams.delete('shared_text');
+  url.searchParams.delete('shared_url');
   if (roomCode) {
     url.searchParams.set('room', roomCode);
   } else {
@@ -27,10 +67,11 @@ function updateUrlRoom(roomCode: string | null): void {
 }
 
 export default function App() {
-  const urlRoom = getRoomFromUrl();
-  const [activeRoom, setActiveRoom] = useState<string | null>(urlRoom);
+  const [launch] = useState<LaunchIntent>(() => parseLaunchIntent());
+  const [widgetMode, setWidgetMode] = useState<boolean>(launch.widget);
+  const [activeRoom, setActiveRoom] = useState<string | null>(launch.room);
   const [initialCode, setInitialCode] = useState<string>(
-    () => urlRoom ?? generateRoomCode()
+    () => launch.room ?? generateRoomCode()
   );
 
   // Attempt silent Google Drive token renewal on launch if previously connected
@@ -43,18 +84,35 @@ export default function App() {
   const handleEnterRoom = (roomCode: string) => {
     const normalized = normalizeRoomCode(roomCode);
     if (normalized.length < 2) return;
+    setWidgetMode(false);
     updateUrlRoom(normalized);
     setActiveRoom(normalized);
   };
 
   const handleLeave = () => {
+    setWidgetMode(false);
     updateUrlRoom(null);
     setActiveRoom(null);
     setInitialCode(generateRoomCode());
   };
 
+  if (widgetMode && activeRoom) {
+    return (
+      <WidgetView
+        initialRoomCode={activeRoom}
+        onOpenFullApp={(code) => handleEnterRoom(code)}
+      />
+    );
+  }
+
   if (activeRoom) {
-    return <Workspace roomCode={activeRoom} onLeave={handleLeave} />;
+    return (
+      <Workspace
+        roomCode={activeRoom}
+        initialSharedText={launch.sharedDraft}
+        onLeave={handleLeave}
+      />
+    );
   }
 
   return (

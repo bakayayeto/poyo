@@ -8,9 +8,9 @@ interface InstallModalProps {
   onClose: () => void;
 }
 
-function getCleanAppUrl(): string {
+function getCleanAppUrl(widget = false): string {
   const url = new URL(window.location.href);
-  url.search = '';
+  url.search = widget ? '?widget=1' : '';
   url.hash = '';
   return url.toString();
 }
@@ -18,6 +18,7 @@ function getCleanAppUrl(): string {
 export function InstallModal({ open, onClose }: InstallModalProps) {
   const { canPromptNative, isStandalone, isIos, triggerInstall } = usePwaInstall();
   const [desktopNote, setDesktopNote] = useState<string | null>(null);
+  const [widgetQr, setWidgetQr] = useState<boolean>(false);
 
   useEffect(() => {
     if (!open) {
@@ -34,7 +35,7 @@ export function InstallModal({ open, onClose }: InstallModalProps) {
 
   if (!open) return null;
 
-  const appUrl = getCleanAppUrl();
+  const appUrl = getCleanAppUrl(widgetQr);
 
   const handleDesktopDownload = async () => {
     if (isStandalone) {
@@ -102,11 +103,20 @@ export function InstallModal({ open, onClose }: InstallModalProps) {
           {/* Choice 01: Mobile QR */}
           <div className="p-6 md:p-7 border-b md:border-b-0 md:border-r border-[#141413] flex flex-col justify-between">
             <div>
-              <div className="flex items-center gap-2 font-mono text-xs text-[#6b6b66] mb-5">
-                <span className="tabular">01</span>
-                <span>·</span>
-                <DeviceIcon device="mobile" />
-                <span className="text-[#141413]">mobile</span>
+              <div className="flex items-center justify-between gap-2 font-mono text-xs text-[#6b6b66] mb-5">
+                <div className="flex items-center gap-2">
+                  <span className="tabular">01</span>
+                  <span>·</span>
+                  <DeviceIcon device="mobile" />
+                  <span className="text-[#141413]">mobile</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWidgetQr((v) => !v)}
+                  className="text-[11px] text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                >
+                  {widgetQr ? 'full app qr' : 'widget qr'}
+                </button>
               </div>
 
               <div className="inline-block border border-[#141413] p-2.5 bg-[#fcfcfb]">
@@ -121,11 +131,15 @@ export function InstallModal({ open, onClose }: InstallModalProps) {
             </div>
 
             <div className="mt-5 font-mono text-[11px] text-[#6b6b66] leading-relaxed">
-              <p className="text-[#141413]">scan with phone camera</p>
+              <p className="text-[#141413]">
+                {widgetQr ? 'scan for compact mobile widget' : 'scan with phone camera'}
+              </p>
               <p className="mt-1">
-                {isIos
-                  ? 'safari: tap share → add to home screen'
-                  : 'ios: share → add to home · android: install app'}
+                {widgetQr
+                  ? '1-tap beam & quick notes · works in android web-widget apps or pinned shortcut'
+                  : isIos
+                    ? 'safari: tap share → add to home screen'
+                    : 'add to home screen · long-press icon for quick widget & shortcuts'}
               </p>
               {canPromptNative && (
                 <button

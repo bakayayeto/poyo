@@ -60,12 +60,14 @@ import { ArchitecturalField } from './ArchitecturalField';
 import { DeviceIcon } from './DeviceIcon';
 import { DriveModal } from './DriveModal';
 import { InstallModal } from './InstallModal';
-import { MediaPreviewModal } from './MediaPreviewModal';
+import { MediaPreviewModal, type PreviewEntry } from './MediaPreviewModal';
 import { hasChecklist, hasLinks, NoteBody, toggleChecklistInText } from './NoteBody';
 import { RoomQrModal } from './RoomQrModal';
+import { RoomVaultDrawer } from './RoomVaultDrawer';
 
 interface WorkspaceProps {
   roomCode: string;
+  initialSharedText?: string;
   onLeave: () => void;
 }
 
@@ -150,7 +152,7 @@ function makeScreenshotName(mimeType: string): string {
   return `screenshot-${stamp}.${ext}`;
 }
 
-export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
+export function Workspace({ roomCode, initialSharedText = '', onLeave }: WorkspaceProps) {
   const localDevice = useMemo(() => detectDeviceType(), []);
   const { isStandalone } = usePwaInstall();
 
@@ -168,6 +170,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const [installOpen, setInstallOpen] = useState<boolean>(false);
   const [driveOpen, setDriveOpen] = useState<boolean>(false);
   const [qrOpen, setQrOpen] = useState<boolean>(false);
+  const [vaultOpen, setVaultOpen] = useState<boolean>(false);
   const [driveConnected, setDriveConnected] = useState<boolean>(() => isDriveConnected());
   const [driveHintReconnect, setDriveHintReconnect] = useState<boolean>(
     () => !isDriveConnected() && wasDriveConnectedPreviously()
@@ -183,10 +186,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [pasteBanner, setPasteBanner] = useState<string | null>(null);
-  const [previewTarget, setPreviewTarget] = useState<{
-    item: FileTransferItem;
-    kind: 'image' | 'video';
-  } | null>(null);
+  const [previewFileId, setPreviewFileId] = useState<string | null>(null);
 
   const hasActiveTransfer = transfers.some(
     (t) => t.status === 'transferring' || t.status === 'queued'
@@ -194,7 +194,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const { isRefreshing, updatePending, refreshApp } = useAppUpdate(hasActiveTransfer);
 
   const [notes, setNotes] = useState<NoteItem[]>(() => loadCachedNotes(roomCode));
-  const [draft, setDraft] = useState<string>('');
+  const [draft, setDraft] = useState<string>(initialSharedText);
   const [noteQuery, setNoteQuery] = useState<string>('');
   const [noteFilter, setNoteFilter] = useState<NoteFilter>('all');
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -464,7 +464,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       setTransfers((prev) => prev.map((t) => (t.id === item.id ? updated : t)));
 
       if (openPreviewKind) {
-        setPreviewTarget({ item: updated, kind: openPreviewKind });
+        setPreviewFileId(updated.id);
       }
     } catch {
       setTransfers((prev) =>
@@ -1122,6 +1122,27 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     [transfers]
   );
 
+  // Always newest-first so latest beamed files & screenshots appear at the top (01 at bottom)
+  const newestTransfers = useMemo(() => [...transfers].reverse(), [transfers]);
+
+  const previewEntries = useMemo<PreviewEntry[]>(() => {
+    const out: PreviewEntry[] = [];
+    for (const item of newestTransfers) {
+      if (!item.downloadUrl) continue;
+      if (isImageMime(item.mimeType, item.name)) {
+        out.push({ item, kind: 'image' });
+      } else if (isVideoMime(item.mimeType, item.name)) {
+        out.push({ item, kind: 'video' });
+      }
+    }
+    return out;
+  }, [newestTransfers]);
+
+  const activePreviewIndex = useMemo(() => {
+    if (!previewFileId) return -1;
+    return previewEntries.findIndex((entry) => entry.item.id === previewFileId);
+  }, [previewEntries, previewFileId]);
+
   const filteredNotes = useMemo(() => {
     const q = noteQuery.trim().toLowerCase();
     return [...notes]
@@ -1170,6 +1191,14 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             className="font-mono text-[11px] text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer shrink-0"
           >
             qr
+          </button>
+          <button
+            type="button"
+            onClick={() => setVaultOpen(true)}
+            title="View room media, files, links, and pinned notes"
+            className="font-mono text-[11px] text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer shrink-0"
+          >
+            media
           </button>
         </div>
 
@@ -1436,11 +1465,11 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             </span>
           </button>
 
-          {/* Chronological transfer list */}
-          {transfers.length > 0 && (
+          {/* Newest-first transfer list (latest on top, 01 on bottom) */}
+          {newestTransfers.length > 0 && (
             <div className="flex-1 min-h-0 overflow-y-auto">
               <ul>
-                {transfers.map((item) => {
+                {newestTransfers.map((item) => {
                   const isActive = item.status === 'transferring' || item.status === 'queued';
                   const hasMediaUrl = Boolean(item.downloadUrl);
                   const isImage = hasMediaUrl && isImageMime(item.mimeType, item.name);
@@ -1500,7 +1529,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                         <div className="mt-3">
                           <button
                             type="button"
-                            onClick={() => setPreviewTarget({ item, kind: 'image' })}
+                            onClick={() => setPreviewFileId(item.id)}
                             title="Click to inspect full-resolution preview"
                             className="block cursor-zoom-in border border-[rgba(20,20,19,0.2)] hover:border-[#141413] bg-[#fcfcfb] focus:outline-none"
                           >
@@ -1596,7 +1625,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                             {mediaKind && (
                               <button
                                 type="button"
-                                onClick={() => setPreviewTarget({ item, kind: mediaKind })}
+                                onClick={() => setPreviewFileId(item.id)}
                                 className="text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
                               >
                                 preview
@@ -1946,10 +1975,29 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
         roomTitle={roomTitle || undefined}
         onClose={() => setQrOpen(false)}
       />
+      <RoomVaultDrawer
+        open={vaultOpen}
+        roomCode={roomCode}
+        transfers={transfers}
+        notes={notes}
+        onClose={() => setVaultOpen(false)}
+        onPreviewMedia={(item) => {
+          setVaultOpen(false);
+          setPreviewFileId(item.id);
+        }}
+        onLoadFromDrive={(item, kind) => {
+          void handleFetchFromDrive(item, kind);
+        }}
+        onUnpinNote={(note) => handleTogglePin(note)}
+      />
       <MediaPreviewModal
-        item={previewTarget?.item ?? null}
-        kind={previewTarget?.kind ?? null}
-        onClose={() => setPreviewTarget(null)}
+        entries={previewEntries}
+        activeIndex={activePreviewIndex}
+        onChangeIndex={(nextIdx) => {
+          const target = previewEntries[nextIdx];
+          if (target) setPreviewFileId(target.item.id);
+        }}
+        onClose={() => setPreviewFileId(null)}
       />
     </div>
   );

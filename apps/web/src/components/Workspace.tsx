@@ -31,6 +31,7 @@ import {
 } from '../utils/format';
 import { DeviceIcon } from './DeviceIcon';
 import { InstallModal } from './InstallModal';
+import { MediaPreviewModal } from './MediaPreviewModal';
 
 interface WorkspaceProps {
   roomCode: string;
@@ -111,12 +112,12 @@ async function copyToClipboard(value: string): Promise<boolean> {
 
 function isImageMime(mime: string, name: string): boolean {
   if (mime.startsWith('image/')) return true;
-  return /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(name);
+  return /\.(png|jpe?g|webp|gif|avif|bmp|svg|heic|heif)$/i.test(name);
 }
 
 function isVideoMime(mime: string, name: string): boolean {
   if (mime.startsWith('video/')) return true;
-  return /\.(mp4|webm|mov|m4v|ogv)$/i.test(name);
+  return /\.(mp4|webm|mov|m4v|ogv|mkv|3gp)$/i.test(name);
 }
 
 export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
@@ -132,6 +133,10 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [previewTarget, setPreviewTarget] = useState<{
+    item: FileTransferItem;
+    kind: 'image' | 'video';
+  } | null>(null);
 
   const hasActiveTransfer = transfers.some(
     (t) => t.status === 'transferring' || t.status === 'queued'
@@ -689,14 +694,14 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
               <ul>
                 {transfers.map((item) => {
                   const isActive = item.status === 'transferring' || item.status === 'queued';
-                  const showImage =
-                    item.status === 'complete' &&
-                    item.downloadUrl &&
-                    isImageMime(item.mimeType, item.name);
-                  const showVideo =
-                    item.status === 'complete' &&
-                    item.downloadUrl &&
-                    isVideoMime(item.mimeType, item.name);
+                  const hasMediaUrl = Boolean(item.downloadUrl);
+                  const isImage = hasMediaUrl && isImageMime(item.mimeType, item.name);
+                  const isVideo = hasMediaUrl && isVideoMime(item.mimeType, item.name);
+                  const mediaKind: 'image' | 'video' | null = isImage
+                    ? 'image'
+                    : isVideo
+                      ? 'video'
+                      : null;
 
                   return (
                     <li
@@ -741,18 +746,25 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                         </div>
                       )}
 
-                      {/* Original-resolution lossless image/video preview */}
-                      {showImage && (
+                      {/* Original-resolution lossless image/video inline preview */}
+                      {isImage && item.downloadUrl && (
                         <div className="mt-3">
-                          <img
-                            src={item.downloadUrl}
-                            alt={item.name}
-                            className="max-h-56 w-auto max-w-full border border-[rgba(20,20,19,0.2)] object-contain bg-[#fcfcfb]"
-                          />
+                          <button
+                            type="button"
+                            onClick={() => setPreviewTarget({ item, kind: 'image' })}
+                            title="Click to inspect full-resolution preview"
+                            className="block cursor-zoom-in border border-[rgba(20,20,19,0.2)] hover:border-[#141413] bg-[#fcfcfb] focus:outline-none"
+                          >
+                            <img
+                              src={item.downloadUrl}
+                              alt={item.name}
+                              className="max-h-56 w-auto max-w-full object-contain block"
+                            />
+                          </button>
                         </div>
                       )}
 
-                      {showVideo && (
+                      {isVideo && item.downloadUrl && (
                         <div className="mt-3">
                           <video
                             src={item.downloadUrl}
@@ -765,20 +777,31 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                       )}
 
                       {item.status === 'complete' && (
-                        <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] tabular text-[#6b6b66]">
+                        <div className="mt-2.5 flex items-center justify-between gap-3 font-mono text-[11px] tabular text-[#6b6b66]">
                           <span>
                             {item.direction === 'out' ? 'sent' : 'received'} · original quality
                             {item.speedMbps > 0 ? ` · ${formatSpeed(item.speedMbps)}` : ''}
                           </span>
-                          {item.downloadUrl && (
-                            <a
-                              href={item.downloadUrl}
-                              download={item.name}
-                              className="text-[#141413] underline underline-offset-4 hover:opacity-70"
-                            >
-                              download
-                            </a>
-                          )}
+                          <div className="flex items-center gap-3.5 shrink-0">
+                            {mediaKind && (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewTarget({ item, kind: mediaKind })}
+                                className="text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                              >
+                                preview
+                              </button>
+                            )}
+                            {item.downloadUrl && (
+                              <a
+                                href={item.downloadUrl}
+                                download={item.name}
+                                className="text-[#141413] underline underline-offset-4 hover:opacity-70"
+                              >
+                                download
+                              </a>
+                            )}
+                          </div>
                         </div>
                       )}
 
@@ -917,6 +940,11 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       </main>
 
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} />
+      <MediaPreviewModal
+        item={previewTarget?.item ?? null}
+        kind={previewTarget?.kind ?? null}
+        onClose={() => setPreviewTarget(null)}
+      />
     </div>
   );
 }

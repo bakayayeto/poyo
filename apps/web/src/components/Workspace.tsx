@@ -29,6 +29,7 @@ import {
   generateId,
 } from '../utils/format';
 import { DeviceIcon } from './DeviceIcon';
+import { InstallModal } from './InstallModal';
 
 interface WorkspaceProps {
   roomCode: string;
@@ -119,14 +120,14 @@ function isVideoMime(mime: string, name: string): boolean {
 
 export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const localDevice = useMemo(() => detectDeviceType(), []);
-  const { canPromptNative, isStandalone, isIos, triggerInstall } = usePwaInstall();
+  const { isStandalone } = usePwaInstall();
 
   const [peerStatus, setPeerStatus] = useState<PeerStatus>('waiting');
   const [transport, setTransport] = useState<ConnectionTransport>('none');
   const [signalingMode, setSignalingMode] = useState<SignalingMode>('ws');
   const [e2eEncrypted, setE2eEncrypted] = useState<boolean>(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>('beam');
-  const [showInstallHelp, setShowInstallHelp] = useState<boolean>(false);
+  const [installOpen, setInstallOpen] = useState<boolean>(false);
 
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -481,17 +482,6 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     }
   };
 
-  const handleInstallClick = async () => {
-    if (canPromptNative) {
-      const outcome = await triggerInstall();
-      if (outcome !== 'manual') {
-        setShowInstallHelp(false);
-        return;
-      }
-    }
-    setShowInstallHelp((prev) => !prev);
-  };
-
   const sortedNotes = useMemo(() => {
     return [...notes].sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -554,7 +544,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           {!isStandalone && (
             <button
               type="button"
-              onClick={() => void handleInstallClick()}
+              onClick={() => setInstallOpen(true)}
               className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
               title="Install poyo on mobile or desktop"
             >
@@ -570,25 +560,6 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           </button>
         </div>
       </header>
-
-      {/* Optional inline install guide bar */}
-      {showInstallHelp && !isStandalone && (
-        <div className="shrink-0 border-b border-[#141413] px-4 md:px-6 py-2 flex items-center justify-between gap-4 font-mono text-[11px] bg-[#fcfcfb] text-[#141413]">
-          <span>
-            {isIos
-              ? 'iphone / ipad: tap share → add to home screen to install poyo.'
-              : 'install app: open browser menu (⋮) → install poyo / add to home screen.'}
-          </span>
-          <button
-            type="button"
-            onClick={() => setShowInstallHelp(false)}
-            className="text-[#6b6b66] hover:text-[#141413] cursor-pointer shrink-0"
-            aria-label="Dismiss install tip"
-          >
-            ×
-          </button>
-        </div>
-      )}
 
       {/* Mobile Tab Bar */}
       <nav
@@ -915,6 +886,8 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           </div>
         </section>
       </main>
+
+      <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} />
     </div>
   );
 }

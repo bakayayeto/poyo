@@ -8,6 +8,16 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import {
+  downloadDriveFileBlob,
+  isDriveAutoSyncEnabled,
+  isDriveConnected,
+  listDriveRoomFiles,
+  loadDriveNotes,
+  saveDriveNotes,
+  subscribeDriveAuth,
+  uploadFileToDrive,
+} from '../cloud/googleDrive';
 import { useAppUpdate } from '../hooks/useAppUpdate';
 import { usePwaInstall } from '../hooks/usePwaInstall';
 import { PeerManager } from '../p2p/peerManager';
@@ -37,6 +47,7 @@ import {
   upsertSavedRoom,
 } from '../utils/storage';
 import { DeviceIcon } from './DeviceIcon';
+import { DriveModal } from './DriveModal';
 import { InstallModal } from './InstallModal';
 import { MediaPreviewModal } from './MediaPreviewModal';
 
@@ -133,6 +144,8 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const [e2eEncrypted, setE2eEncrypted] = useState<boolean>(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>('beam');
   const [installOpen, setInstallOpen] = useState<boolean>(false);
+  const [driveOpen, setDriveOpen] = useState<boolean>(false);
+  const [driveConnected, setDriveConnected] = useState<boolean>(() => isDriveConnected());
 
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -158,8 +171,16 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const dragDepthRef = useRef<number>(0);
   const notesRef = useRef<NoteItem[]>(notes);
   const objectUrlsRef = useRef<string[]>([]);
+  const fileBlobsRef = useRef<Map<string, Blob>>(new Map());
+  const driveLoadedRef = useRef<boolean>(false);
 
   notesRef.current = notes;
+
+  useEffect(() => {
+    return subscribeDriveAuth(() => {
+      setDriveConnected(isDriveConnected());
+    });
+  }, []);
 
   useEffect(() => {
     try {
@@ -213,6 +234,170 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       lastPreview,
     });
   }, [roomCode, notes, transfers]);
+
+  // Restore saved notes and file listing from Google Drive when connected
+  useEffect(() => {
+    if (!driveConnected) {
+      driveLoadedRef.current = false;
+      return;
+    }
+
+    let cancelled = false;
+
+    void Promise.all([loadDriveNotes(roomCode), listDriveRoomFiles(roomCode)])
+      .then(([remoteNotes, remoteFiles]) => {
+        if (cancelled) return;
+        driveLoadedRef.current = true;
+
+        if (remoteNotes.length > 0) {
+          setNotes((prev) => {
+            const byId = new Map<string, NoteItem>();
+            for (const n of prev) byId.set(n.id, n);
+            for (const rn of remoteNotes) {
+              if (!byId.has(rn.id)) {
+                byId.set(rn.id, { ...rn, sender: 'peer' });
+              }
+            }
+            return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+          });
+        }
+
+        if (remoteFiles.length > 0) {
+          setTransfers((prev) => {
+            const existingNamesAndSizes = new Set(
+              prev.map((t) => `${t.name}::${t.size}`)
+            );
+            const existingDriveIds = new Set(
+              prev.map((t) => t.driveFileId).filter(Boolean)
+            );
+            const additions: FileTransferItem[] = [];
+
+            for (const rf of remoteFiles) {
+              if (
+                existingDriveIds.has(rf.id) ||
+                existingNamesAndSizes.has(`${rf.name}::${rf.size}`)
+              ) {
+                continue;
+              }
+              additions.push({
+                id: `drive-${rf.id}`,
+                index: 0,
+                name: rf.name,
+                size: rf.size,
+                mimeType: rf.mimeType,
+                direction: 'in',
+                status: 'complete',
+                percent: 100,
+                bytesTransferred: rf.size,
+                speedMbps: 0,
+                driveFileId: rf.id,
+                driveSyncState: 'remote',
+              });
+            }
+
+            if (additions.length === 0) return prev;
+            const merged = [...prev, ...additions].map((t, i) => ({
+              ...t,
+              index: i + 1,
+            }));
+            transferCounterRef.current = merged.length;
+            return merged;
+          });
+        }
+      })
+      .catch(() => {
+        driveLoadedRef.current = true;
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [driveConnected, roomCode]);
+
+  // Debounced auto-backup of notes.json to Google Drive
+  useEffect(() => {
+    if (!driveConnected || !isDriveAutoSyncEnabled() || !driveLoadedRef.current) return;
+    if (notes.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      const records: NoteRecord[] = notes.map(({ id, text, createdAt, pinned, device }) => ({
+        id,
+        text,
+        createdAt,
+        pinned,
+        device,
+      }));
+      void saveDriveNotes(roomCode, records).catch(() => undefined);
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [driveConnected, roomCode, notes]);
+
+  const backupTransferToDrive = useCallback(
+    async (id: string, name: string, mimeType: string, blob: Blob) => {
+      if (!isDriveConnected()) return;
+      setTransfers((prev) =>
+        prev.map((t) => (t.id === id ? { ...t, driveSyncState: 'saving' } : t))
+      );
+      try {
+        const driveFileId = await uploadFileToDrive(roomCode, name, mimeType, blob);
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === id ? { ...t, driveFileId, driveSyncState: 'saved' } : t
+          )
+        );
+      } catch {
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === id ? { ...t, driveSyncState: undefined } : t
+          )
+        );
+      }
+    },
+    [roomCode]
+  );
+
+  const handleFetchFromDrive = async (
+    item: FileTransferItem,
+    openPreviewKind?: 'image' | 'video'
+  ) => {
+    if (!item.driveFileId) return;
+    setTransfers((prev) =>
+      prev.map((t) => (t.id === item.id ? { ...t, driveSyncState: 'loading' } : t))
+    );
+    try {
+      const blob = await downloadDriveFileBlob(item.driveFileId);
+      const url = URL.createObjectURL(blob);
+      objectUrlsRef.current.push(url);
+      fileBlobsRef.current.set(item.id, blob);
+      void saveFileToArchive({
+        id: item.id,
+        roomCode,
+        index: item.index,
+        name: item.name,
+        size: blob.size || item.size,
+        mimeType: item.mimeType,
+        direction: item.direction,
+        device: item.device,
+        blob,
+      });
+
+      const updated: FileTransferItem = {
+        ...item,
+        downloadUrl: url,
+        driveSyncState: 'saved',
+      };
+      setTransfers((prev) => prev.map((t) => (t.id === item.id ? updated : t)));
+
+      if (openPreviewKind) {
+        setPreviewTarget({ item: updated, kind: openPreviewKind });
+      }
+    } catch {
+      setTransfers((prev) =>
+        prev.map((t) => (t.id === item.id ? { ...t, driveSyncState: 'remote' } : t))
+      );
+    }
+  };
 
   const handleNotesAppMessage = useCallback((msg: NotesAppMessage) => {
     switch (msg.type) {
@@ -297,6 +482,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       },
       onIncomingFileComplete: (meta, downloadUrl, speedMbps, blob) => {
         objectUrlsRef.current.push(downloadUrl);
+        fileBlobsRef.current.set(meta.id, blob);
         void saveFileToArchive({
           id: meta.id,
           roomCode,
@@ -322,6 +508,9 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
               : item
           )
         );
+        if (isDriveConnected() && isDriveAutoSyncEnabled()) {
+          void backupTransferToDrive(meta.id, meta.name, meta.mimeType, blob);
+        }
       },
       onIncomingFileError: (id, message) => {
         setTransfers((prev) =>
@@ -424,6 +613,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
         const id = generateId();
         const localUrl = URL.createObjectURL(file);
         objectUrlsRef.current.push(localUrl);
+        fileBlobsRef.current.set(id, file);
         void saveFileToArchive({
           id,
           roomCode,
@@ -454,8 +644,19 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
       setTransfers((prev) => [...prev, ...uiItems]);
       peerRef.current?.enqueueFiles(queuedItems);
+
+      if (isDriveConnected() && isDriveAutoSyncEnabled()) {
+        for (const q of queuedItems) {
+          void backupTransferToDrive(
+            q.id,
+            q.file.name,
+            q.file.type || 'application/octet-stream',
+            q.file
+          );
+        }
+      }
     },
-    [localDevice, roomCode]
+    [localDevice, roomCode, backupTransferToDrive]
   );
 
   const handleRemoveTransfer = (id: string) => {
@@ -628,6 +829,14 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
         </div>
 
         <div className="flex items-center justify-end gap-3 md:gap-4">
+          <button
+            type="button"
+            onClick={() => setDriveOpen(true)}
+            className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+            title="Google Drive cloud backup"
+          >
+            {driveConnected ? 'drive ✓' : 'drive'}
+          </button>
           <button
             type="button"
             onClick={refreshApp}
@@ -853,12 +1062,60 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                       )}
 
                       {item.status === 'complete' && (
-                        <div className="mt-2.5 flex items-center justify-between gap-3 font-mono text-[11px] tabular text-[#6b6b66]">
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular text-[#6b6b66]">
                           <span>
-                            {item.direction === 'out' ? 'sent' : 'received'} · original quality
-                            {item.speedMbps > 0 ? ` · ${formatSpeed(item.speedMbps)}` : ''}
+                            {item.driveSyncState === 'remote'
+                              ? 'stored in google drive · original quality'
+                              : item.driveSyncState === 'loading'
+                                ? 'loading from google drive…'
+                                : item.driveSyncState === 'saving'
+                                  ? `${item.direction === 'out' ? 'sent' : 'received'} · backing up to drive…`
+                                  : item.driveSyncState === 'saved'
+                                    ? `${item.direction === 'out' ? 'sent' : 'received'} · saved to drive`
+                                    : `${item.direction === 'out' ? 'sent' : 'received'} · original quality`}
+                            {item.speedMbps > 0 && item.driveSyncState !== 'remote'
+                              ? ` · ${formatSpeed(item.speedMbps)}`
+                              : ''}
                           </span>
                           <div className="flex items-center gap-3.5 shrink-0">
+                            {item.driveSyncState === 'remote' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const kind = isImageMime(item.mimeType, item.name)
+                                    ? 'image'
+                                    : isVideoMime(item.mimeType, item.name)
+                                      ? 'video'
+                                      : undefined;
+                                  void handleFetchFromDrive(item, kind);
+                                }}
+                                className="text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                              >
+                                load from drive
+                              </button>
+                            )}
+                            {driveConnected &&
+                              !item.driveFileId &&
+                              item.driveSyncState !== 'saving' &&
+                              fileBlobsRef.current.has(item.id) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const blob = fileBlobsRef.current.get(item.id);
+                                    if (blob) {
+                                      void backupTransferToDrive(
+                                        item.id,
+                                        item.name,
+                                        item.mimeType,
+                                        blob
+                                      );
+                                    }
+                                  }}
+                                  className="text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                                >
+                                  save to drive
+                                </button>
+                              )}
                             {mediaKind && (
                               <button
                                 type="button"
@@ -1024,6 +1281,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       </main>
 
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} />
+      <DriveModal open={driveOpen} onClose={() => setDriveOpen(false)} />
       <MediaPreviewModal
         item={previewTarget?.item ?? null}
         kind={previewTarget?.kind ?? null}

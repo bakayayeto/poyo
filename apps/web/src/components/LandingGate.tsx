@@ -1,5 +1,10 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
+import {
+  isDriveConnected,
+  listDriveRooms,
+  subscribeDriveAuth,
+} from '../cloud/googleDrive';
 import { useAppUpdate } from '../hooks/useAppUpdate';
 import { usePwaInstall } from '../hooks/usePwaInstall';
 import {
@@ -14,6 +19,7 @@ import {
   loadSavedRooms,
   type SavedRoomSummary,
 } from '../utils/storage';
+import { DriveModal } from './DriveModal';
 import { InstallModal } from './InstallModal';
 
 interface LandingGateProps {
@@ -21,14 +27,73 @@ interface LandingGateProps {
   onEnterRoom: (roomCode: string) => void;
 }
 
+interface RoomListItem extends SavedRoomSummary {
+  inDrive?: boolean;
+}
+
 export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) {
   const [roomCode, setRoomCode] = useState<string>(initialRoomCode);
   const [showQr, setShowQr] = useState<boolean>(false);
   const [installOpen, setInstallOpen] = useState<boolean>(false);
-  const [savedRooms, setSavedRooms] = useState<SavedRoomSummary[]>(() => loadSavedRooms());
+  const [driveOpen, setDriveOpen] = useState<boolean>(false);
+  const [driveConnected, setDriveConnected] = useState<boolean>(() => isDriveConnected());
+  const [savedRooms, setSavedRooms] = useState<RoomListItem[]>(() => loadSavedRooms());
 
   const { isStandalone } = usePwaInstall();
   const { isRefreshing, refreshApp } = useAppUpdate(false);
+
+  useEffect(() => {
+    const syncDrive = () => setDriveConnected(isDriveConnected());
+    return subscribeDriveAuth(syncDrive);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const localRooms = loadSavedRooms();
+
+    if (!driveConnected) {
+      setSavedRooms(localRooms);
+      return;
+    }
+
+    void listDriveRooms()
+      .then((driveFolders) => {
+        if (cancelled) return;
+        const byCode = new Map<string, RoomListItem>();
+        for (const r of localRooms) {
+          byCode.set(r.roomCode, { ...r });
+        }
+        for (const folder of driveFolders) {
+          const existing = byCode.get(folder.roomCode);
+          if (existing) {
+            byCode.set(folder.roomCode, {
+              ...existing,
+              lastActiveAt: Math.max(existing.lastActiveAt, folder.modifiedTime),
+              inDrive: true,
+            });
+          } else {
+            byCode.set(folder.roomCode, {
+              roomCode: folder.roomCode,
+              lastActiveAt: folder.modifiedTime,
+              noteCount: 0,
+              fileCount: 0,
+              lastPreview: 'stored in google drive',
+              inDrive: true,
+            });
+          }
+        }
+        setSavedRooms(
+          Array.from(byCode.values()).sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setSavedRooms(localRooms);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [driveConnected]);
 
   const normalized = normalizeRoomCode(roomCode);
   const canEnter = normalized.length >= 2;
@@ -46,7 +111,7 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
 
   const handleDeleteRoom = async (code: string) => {
     await deleteSavedRoom(code);
-    setSavedRooms(loadSavedRooms());
+    setSavedRooms((prev) => prev.filter((r) => r.roomCode !== code));
   };
 
   return (
@@ -158,10 +223,11 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
                         {room.roomCode}
                       </span>
                       <span className="font-mono text-[11px] tabular text-[#6b6b66] shrink-0">
+                        {room.inDrive ? 'drive · ' : ''}
                         {room.noteCount > 0 ? `${room.noteCount}n` : ''}
                         {room.noteCount > 0 && room.fileCount > 0 ? ' · ' : ''}
                         {room.fileCount > 0 ? `${room.fileCount}f` : ''}
-                        {' · '}
+                        {(room.noteCount > 0 || room.fileCount > 0) ? ' · ' : ''}
                         {formatTimestamp(room.lastActiveAt)}
                       </span>
                     </div>
@@ -191,9 +257,18 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
       {/* Subtle footer hairline */}
       <footer className="border-t border-[#141413] px-6 py-4 md:px-10 flex flex-wrap items-center justify-between gap-3">
         <p className="font-mono text-[11px] text-[#6b6b66] tracking-tight">
-          webrtc encrypted · saved locally on device · no cloud storage
+          {driveConnected
+            ? 'webrtc encrypted · synced to your google drive'
+            : 'webrtc encrypted · saved locally on device'}
         </p>
         <div className="flex items-center gap-4">
+          <button
+            type="button"
+            onClick={() => setDriveOpen(true)}
+            className="font-mono text-[11px] text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+          >
+            {driveConnected ? 'drive ✓' : 'google drive'}
+          </button>
           <button
             type="button"
             onClick={refreshApp}
@@ -216,6 +291,7 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
       </footer>
 
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} />
+      <DriveModal open={driveOpen} onClose={() => setDriveOpen(false)} />
     </div>
   );
 }

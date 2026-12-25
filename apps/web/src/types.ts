@@ -23,6 +23,8 @@ export interface FileTransferItem {
   speedMbps: number;
   device?: DeviceType;
   downloadUrl?: string;
+  driveFileId?: string;
+  driveSyncState?: 'saving' | 'saved' | 'remote' | 'loading';
   error?: string;
 }
 

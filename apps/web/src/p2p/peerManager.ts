@@ -38,7 +38,8 @@ export interface PeerManagerCallbacks {
     meta: FileMetaPayload,
     downloadUrl: string,
     speedMbps: number,
-    blob: Blob
+    blob: Blob,
+    verifiedLossless: boolean
   ) => void;
   onIncomingFileError: (id: string, message: string) => void;
   onOutgoingFileProgress: (progress: TransferProgress) => void;
@@ -171,8 +172,14 @@ export class PeerManager {
       {
         onStart: (meta) => this.callbacks.onIncomingFileStart(meta),
         onProgress: (progress) => this.callbacks.onIncomingFileProgress(progress),
-        onComplete: (meta, downloadUrl, speedMbps, blob) =>
-          this.callbacks.onIncomingFileComplete(meta, downloadUrl, speedMbps, blob),
+        onComplete: (meta, downloadUrl, speedMbps, blob, verifiedLossless) =>
+          this.callbacks.onIncomingFileComplete(
+            meta,
+            downloadUrl,
+            speedMbps,
+            blob,
+            verifiedLossless
+          ),
         onError: (id, message) => this.callbacks.onIncomingFileError(id, message),
       }
     );
@@ -254,6 +261,18 @@ export class PeerManager {
     void this.drainOutgoingQueue();
   }
 
+  retryConnection(): void {
+    if (this.destroyed) return;
+    if (this.mqttRelay) {
+      this.mqttRelay.ensureConnected();
+    }
+    if (!this.isP2PReady()) {
+      this.cleanupPeerConnection();
+      this.emitStatus();
+      this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
+    }
+  }
+
   async sendNotesAppMessage(message: NotesAppMessage): Promise<void> {
     const isP2POpen = this.notesChannel?.readyState === 'open';
 
@@ -264,9 +283,11 @@ export class PeerManager {
 
     if (
       message.type === 'note-add' ||
+      message.type === 'note-edit' ||
       message.type === 'note-pin' ||
       message.type === 'note-delete' ||
-      message.type === 'notes-sync'
+      message.type === 'notes-sync' ||
+      message.type === 'room-title'
     ) {
       if (this.pendingNotesQueue.length < 100) {
         this.pendingNotesQueue.push(message);

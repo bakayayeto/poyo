@@ -1,5 +1,5 @@
 import type { DeviceType, FileMetaPayload, NotesAppMessage } from '../types';
-import { packBinaryChunk, unpackBinaryChunk } from './crypto';
+import { computeBlobSha256, packBinaryChunk, unpackBinaryChunk } from './crypto';
 
 export const CHUNK_SIZE = 64 * 1024; // 64 KB
 export const BUFFERED_LOW_THRESHOLD = 262_144; // 256 KB
@@ -60,6 +60,7 @@ export async function sendFileOverChannel(params: {
   }
 
   const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+  const sha256 = await computeBlobSha256(file);
   const meta: FileMetaPayload = {
     id,
     name: file.name,
@@ -67,6 +68,7 @@ export async function sendFileOverChannel(params: {
     mimeType: file.type || 'application/octet-stream',
     totalChunks,
     device,
+    sha256,
   };
 
   await sendControl({ type: 'file-meta', meta });
@@ -130,7 +132,13 @@ interface IncomingState {
 export interface FileReceiverCallbacks {
   onStart: (meta: FileMetaPayload) => void;
   onProgress: (progress: TransferProgress) => void;
-  onComplete: (meta: FileMetaPayload, downloadUrl: string, speedMbps: number, blob: Blob) => void;
+  onComplete: (
+    meta: FileMetaPayload,
+    downloadUrl: string,
+    speedMbps: number,
+    blob: Blob,
+    verifiedLossless: boolean
+  ) => void;
   onError: (id: string, message: string) => void;
 }
 
@@ -161,7 +169,7 @@ export class FileReceiver {
       if (meta.size === 0) {
         const blob = new Blob([], { type: meta.mimeType || 'application/octet-stream' });
         const url = URL.createObjectURL(blob);
-        this.callbacks.onComplete(meta, url, 0, blob);
+        this.callbacks.onComplete(meta, url, 0, blob, true);
         return;
       }
 
@@ -208,8 +216,20 @@ export class FileReceiver {
           });
           current.chunks.length = 0;
           const url = URL.createObjectURL(blob);
+          const receivedHash = current.meta.sha256
+            ? await computeBlobSha256(blob)
+            : undefined;
+          const verifiedLossless = Boolean(
+            current.meta.sha256 && receivedHash && receivedHash === current.meta.sha256
+          );
           this.active = this.pending.shift() ?? null;
-          this.callbacks.onComplete(current.meta, url, speedMbps, blob);
+          this.callbacks.onComplete(
+            current.meta,
+            url,
+            speedMbps,
+            blob,
+            verifiedLossless
+          );
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to decode file chunk';

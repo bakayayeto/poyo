@@ -8,6 +8,7 @@ const MAX_ARCHIVE_FILE_BYTES = 50 * 1024 * 1024; // 50 MB per archived file
 
 export interface SavedRoomSummary {
   roomCode: string;
+  title?: string;
   lastActiveAt: number;
   noteCount: number;
   fileCount: number;
@@ -29,6 +30,37 @@ interface ArchivedFileRecord {
 
 export function notesStorageKey(roomCode: string): string {
   return `poyo:notes:${roomCode.trim().toUpperCase()}`;
+}
+
+export function roomTitleStorageKey(roomCode: string): string {
+  return `poyo:title:${roomCode.trim().toUpperCase()}`;
+}
+
+export function loadRoomTitle(roomCode: string): string {
+  try {
+    return localStorage.getItem(roomTitleStorageKey(roomCode))?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveRoomTitle(roomCode: string, title: string): void {
+  const normalized = roomCode.trim().toUpperCase();
+  const clean = title.trim().slice(0, 48);
+  try {
+    if (clean) {
+      localStorage.setItem(roomTitleStorageKey(normalized), clean);
+    } else {
+      localStorage.removeItem(roomTitleStorageKey(normalized));
+    }
+    const existing = loadSavedRooms();
+    const updated = existing.map((r) =>
+      r.roomCode === normalized ? { ...r, title: clean || undefined } : r
+    );
+    localStorage.setItem(ROOMS_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function loadSavedRooms(): SavedRoomSummary[] {
@@ -220,6 +252,7 @@ export async function deleteSavedRoom(roomCode: string): Promise<void> {
     const remaining = loadSavedRooms().filter((r) => r.roomCode !== normalized);
     localStorage.setItem(ROOMS_KEY, JSON.stringify(remaining));
     localStorage.removeItem(notesStorageKey(normalized));
+    localStorage.removeItem(roomTitleStorageKey(normalized));
   } catch {
     // Ignore storage errors
   }

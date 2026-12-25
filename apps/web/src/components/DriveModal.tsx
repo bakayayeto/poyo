@@ -18,9 +18,10 @@ import { formatBytes } from '../utils/format';
 interface DriveModalProps {
   open: boolean;
   onClose: () => void;
+  onSyncNow?: () => void;
 }
 
-export function DriveModal({ open, onClose }: DriveModalProps) {
+export function DriveModal({ open, onClose, onSyncNow }: DriveModalProps) {
   const bakedClientId = getBakedGoogleClientId();
   const [clientId, setClientId] = useState<string>(() => getGoogleClientId());
   const [connected, setConnected] = useState<boolean>(() => isDriveConnected());
@@ -177,13 +178,27 @@ export function DriveModal({ open, onClose }: DriveModalProps) {
             </div>
 
             <div className="pt-2 flex items-center justify-between gap-4">
-              <button
-                type="button"
-                onClick={handleDisconnect}
-                className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
-              >
-                disconnect drive
-              </button>
+              <div className="flex items-center gap-4">
+                <button
+                  type="button"
+                  onClick={handleDisconnect}
+                  className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                >
+                  disconnect
+                </button>
+                {onSyncNow && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSyncNow();
+                      onClose();
+                    }}
+                    className="font-mono text-xs text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                  >
+                    sync now ↻
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={onClose}

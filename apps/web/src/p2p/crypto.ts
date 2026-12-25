@@ -34,6 +34,23 @@ export async function generateEphemeralKey(): Promise<CryptoKey> {
   );
 }
 
+export async function computeBlobSha256(blob: Blob): Promise<string | undefined> {
+  // Hash files up to 100 MB in-memory to verify bit-for-bit lossless integrity quickly
+  if (!isCryptoSupported() || blob.size > 100 * 1024 * 1024) return undefined;
+  try {
+    const buffer = await blob.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    const bytes = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function deriveRoomKey(roomId: string): Promise<CryptoKey | null> {
   if (!isCryptoSupported()) return null;
   const seed = new TextEncoder().encode(`poyo-room-e2e-v1::${roomId.trim().toUpperCase()}`);

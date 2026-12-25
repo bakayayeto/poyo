@@ -22,6 +22,8 @@ export interface FileTransferItem {
   bytesTransferred: number;
   speedMbps: number;
   device?: DeviceType;
+  sha256?: string;
+  verifiedLossless?: boolean;
   downloadUrl?: string;
   driveFileId?: string;
   driveSyncState?: 'saving' | 'saved' | 'remote' | 'loading';
@@ -32,6 +34,7 @@ export interface NoteRecord {
   id: string;
   text: string;
   createdAt: number;
+  updatedAt?: number;
   pinned: boolean;
   device?: DeviceType;
 }
@@ -47,13 +50,16 @@ export interface FileMetaPayload {
   mimeType: string;
   totalChunks: number;
   device?: DeviceType;
+  sha256?: string;
 }
 
 export type NotesAppMessage =
   | { type: 'note-add'; note: NoteRecord }
+  | { type: 'note-edit'; id: string; text: string; updatedAt: number }
   | { type: 'note-pin'; id: string; pinned: boolean }
   | { type: 'note-delete'; id: string }
-  | { type: 'notes-sync'; notes: NoteRecord[] }
+  | { type: 'notes-sync'; notes: NoteRecord[]; roomTitle?: string }
+  | { type: 'room-title'; title: string }
   | { type: 'file-meta'; meta: FileMetaPayload }
   | { type: 'file-complete'; id: string };
 

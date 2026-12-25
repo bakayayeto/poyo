@@ -4,6 +4,7 @@ const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const GIS_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
 const CLIENT_ID_STORAGE_KEY = 'poyo:drive:clientId';
 const AUTO_SYNC_STORAGE_KEY = 'poyo:drive:autoSync';
+const WAS_CONNECTED_STORAGE_KEY = 'poyo:drive:wasConnected';
 const TOKEN_STORAGE_KEY = 'poyo:drive:token';
 const ROOT_FOLDER_NAME = 'poyo';
 const NOTES_FILENAME = 'notes.json';
@@ -159,6 +160,14 @@ export function isDriveConnected(): boolean {
   return Boolean(activeToken && Date.now() < activeToken.expiresAt - 30_000);
 }
 
+export function wasDriveConnectedPreviously(): boolean {
+  try {
+    return localStorage.getItem(WAS_CONNECTED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
 export function getCachedDriveAccount(): DriveAccountInfo | null {
   return accountCache;
 }
@@ -261,6 +270,11 @@ export async function connectGoogleDrive(clientIdInput?: string): Promise<DriveA
     accessToken: tokenResp.access_token,
     expiresAt: Date.now() + expiresInMs,
   });
+  try {
+    localStorage.setItem(WAS_CONNECTED_STORAGE_KEY, 'true');
+  } catch {
+    // Ignore storage errors
+  }
 
   rootFolderIdCache = null;
   roomFolderCache.clear();
@@ -276,6 +290,11 @@ export function disconnectGoogleDrive(): void {
   accountCache = null;
   rootFolderIdCache = null;
   roomFolderCache.clear();
+  try {
+    localStorage.removeItem(WAS_CONNECTED_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
   saveStoredToken(null);
 
   if (token && window.google?.accounts?.oauth2?.revoke) {
@@ -416,13 +435,18 @@ export async function listDriveRooms(): Promise<DriveRoomFolder[]> {
   return folders;
 }
 
-export async function loadDriveNotes(roomCode: string): Promise<NoteRecord[]> {
-  if (!isDriveConnected()) return [];
+export interface DriveNotesPayload {
+  notes: NoteRecord[];
+  roomTitle?: string;
+}
+
+export async function loadDriveNotes(roomCode: string): Promise<DriveNotesPayload> {
+  if (!isDriveConnected()) return { notes: [] };
 
   const rootId = await findFolder(ROOT_FOLDER_NAME);
-  if (!rootId) return [];
+  if (!rootId) return { notes: [] };
   const roomId = await findFolder(roomCode.trim().toUpperCase(), rootId);
-  if (!roomId) return [];
+  if (!roomId) return { notes: [] };
   roomFolderCache.set(roomCode.trim().toUpperCase(), roomId);
 
   const q = encodeURIComponent(
@@ -431,32 +455,49 @@ export async function loadDriveNotes(roomCode: string): Promise<NoteRecord[]> {
   const listRes = await driveFetch(
     `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=1`
   );
-  if (!listRes.ok) return [];
+  if (!listRes.ok) return { notes: [] };
   const listData = (await listRes.json()) as { files?: Array<{ id: string }> };
   const fileId = listData.files?.[0]?.id;
-  if (!fileId) return [];
+  if (!fileId) return { notes: [] };
 
   const fileRes = await driveFetch(
     `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`
   );
-  if (!fileRes.ok) return [];
+  if (!fileRes.ok) return { notes: [] };
 
   try {
     const parsed = (await fileRes.json()) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { notes?: unknown }).notes)
+        ? (parsed as { notes: unknown[] }).notes
+        : [];
+    const roomTitle =
+      !Array.isArray(parsed) &&
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof (parsed as { roomTitle?: unknown }).roomTitle === 'string'
+        ? (parsed as { roomTitle: string }).roomTitle.trim()
+        : undefined;
+
+    const notes = rawList.filter(
       (n): n is NoteRecord =>
         Boolean(n) &&
         typeof n === 'object' &&
         typeof (n as NoteRecord).id === 'string' &&
         typeof (n as NoteRecord).text === 'string'
     );
+    return { notes, roomTitle };
   } catch {
-    return [];
+    return { notes: [] };
   }
 }
 
-export async function saveDriveNotes(roomCode: string, notes: NoteRecord[]): Promise<void> {
+export async function saveDriveNotes(
+  roomCode: string,
+  notes: NoteRecord[],
+  roomTitle?: string
+): Promise<void> {
   if (!isDriveConnected()) return;
 
   const roomId = await ensureRoomFolder(roomCode);
@@ -471,7 +512,14 @@ export async function saveDriveNotes(roomCode: string, notes: NoteRecord[]): Pro
     : {};
   const existingId = listData.files?.[0]?.id;
 
-  const payload = JSON.stringify(notes, null, 2);
+  const payload = JSON.stringify(
+    {
+      roomTitle: roomTitle?.trim() || undefined,
+      notes,
+    },
+    null,
+    2
+  );
 
   if (existingId) {
     await driveFetch(

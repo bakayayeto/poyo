@@ -6,8 +6,8 @@ import {
   useState,
   type DragEvent,
   type KeyboardEvent,
-  type ReactNode,
 } from 'react';
+import { poyoSound } from '../audio/poyoSoundEngine';
 import {
   downloadDriveFileBlob,
   isDriveAutoSyncEnabled,
@@ -17,9 +17,11 @@ import {
   saveDriveNotes,
   subscribeDriveAuth,
   uploadFileToDrive,
+  wasDriveConnectedPreviously,
 } from '../cloud/googleDrive';
 import { useAppUpdate } from '../hooks/useAppUpdate';
 import { usePwaInstall } from '../hooks/usePwaInstall';
+import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import { PeerManager } from '../p2p/peerManager';
 import type {
   ConnectionTransport,
@@ -42,14 +44,20 @@ import {
 import {
   deleteArchivedFile,
   loadArchivedFiles,
+  loadRoomTitle,
   notesStorageKey,
   saveFileToArchive,
+  saveRoomTitle,
   upsertSavedRoom,
 } from '../utils/storage';
+import { AmbientToggle } from './AmbientToggle';
+import { ArchitecturalField } from './ArchitecturalField';
 import { DeviceIcon } from './DeviceIcon';
 import { DriveModal } from './DriveModal';
 import { InstallModal } from './InstallModal';
 import { MediaPreviewModal } from './MediaPreviewModal';
+import { hasChecklist, hasLinks, NoteBody, toggleChecklistInText } from './NoteBody';
+import { RoomQrModal } from './RoomQrModal';
 
 interface WorkspaceProps {
   roomCode: string;
@@ -57,8 +65,7 @@ interface WorkspaceProps {
 }
 
 type MobileTab = 'beam' | 'notes';
-
-const URL_REGEX = /(https?:\/\/[^\s<>"']+)/g;
+type NoteFilter = 'all' | 'pinned' | 'links' | 'tasks';
 
 function loadCachedNotes(roomCode: string): NoteItem[] {
   try {
@@ -77,26 +84,6 @@ function loadCachedNotes(roomCode: string): NoteItem[] {
   } catch {
     return [];
   }
-}
-
-function renderLinkedText(text: string): ReactNode[] {
-  const parts = text.split(URL_REGEX);
-  return parts.map((part, i) => {
-    if (part.startsWith('http://') || part.startsWith('https://')) {
-      return (
-        <a
-          key={i}
-          href={part}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="underline underline-offset-4 break-all hover:opacity-70"
-        >
-          {part}
-        </a>
-      );
-    }
-    return <span key={i}>{part}</span>;
-  });
 }
 
 async function copyToClipboard(value: string): Promise<boolean> {
@@ -134,6 +121,30 @@ function isVideoMime(mime: string, name: string): boolean {
   return /\.(mp4|webm|mov|m4v|ogv|mkv|3gp)$/i.test(name);
 }
 
+function isAudioMime(mime: string, name: string): boolean {
+  if (mime.startsWith('audio/')) return true;
+  return /\.(mp3|wav|m4a|ogg|opus|aac|flac|webm)$/i.test(name) && !isVideoMime(mime, name);
+}
+
+function formatDuration(seconds: number): string {
+  const mm = String(Math.floor(seconds / 60)).padStart(2, '0');
+  const ss = String(seconds % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+function makeScreenshotName(mimeType: string): string {
+  const ext = mimeType.includes('jpeg')
+    ? 'jpg'
+    : mimeType.includes('webp')
+      ? 'webp'
+      : 'png';
+  const d = new Date();
+  const stamp = [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join('');
+  return `screenshot-${stamp}.${ext}`;
+}
+
 export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const localDevice = useMemo(() => detectDeviceType(), []);
   const { isStandalone } = usePwaInstall();
@@ -143,12 +154,25 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const [signalingMode, setSignalingMode] = useState<SignalingMode>('ws');
   const [e2eEncrypted, setE2eEncrypted] = useState<boolean>(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>('beam');
+
   const [installOpen, setInstallOpen] = useState<boolean>(false);
   const [driveOpen, setDriveOpen] = useState<boolean>(false);
+  const [qrOpen, setQrOpen] = useState<boolean>(false);
   const [driveConnected, setDriveConnected] = useState<boolean>(() => isDriveConnected());
+  const [driveHintReconnect, setDriveHintReconnect] = useState<boolean>(
+    () => !isDriveConnected() && wasDriveConnectedPreviously()
+  );
+  const [driveSyncNonce, setDriveSyncNonce] = useState<number>(0);
+
+  const [roomTitle, setRoomTitle] = useState<string>(() => loadRoomTitle(roomCode));
+  const [editingTitle, setEditingTitle] = useState<boolean>(false);
+  const [titleDraft, setTitleDraft] = useState<string>('');
+  const [soundOn, setSoundOn] = useState<boolean>(() => poyoSound.getState().sfx);
+  const [wsPulse, setWsPulse] = useState<number>(0);
 
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [pasteBanner, setPasteBanner] = useState<string | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{
     item: FileTransferItem;
     kind: 'image' | 'video';
@@ -161,6 +185,10 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
   const [notes, setNotes] = useState<NoteItem[]>(() => loadCachedNotes(roomCode));
   const [draft, setDraft] = useState<string>('');
+  const [noteQuery, setNoteQuery] = useState<string>('');
+  const [noteFilter, setNoteFilter] = useState<NoteFilter>('all');
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editNoteDraft, setEditNoteDraft] = useState<string>('');
   const [copiedNoteId, setCopiedNoteId] = useState<string | null>(null);
   const [copiedRoom, setCopiedRoom] = useState<boolean>(false);
   const [clipboardError, setClipboardError] = useState<boolean>(false);
@@ -170,15 +198,27 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const transferCounterRef = useRef<number>(0);
   const dragDepthRef = useRef<number>(0);
   const notesRef = useRef<NoteItem[]>(notes);
+  const roomTitleRef = useRef<string>(roomTitle);
+  const prevStatusRef = useRef<PeerStatus>('waiting');
   const objectUrlsRef = useRef<string[]>([]);
   const fileBlobsRef = useRef<Map<string, Blob>>(new Map());
   const driveLoadedRef = useRef<boolean>(false);
 
   notesRef.current = notes;
+  roomTitleRef.current = roomTitle;
+
+  const canWebShare =
+    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  useEffect(() => {
+    return poyoSound.subscribe((s) => setSoundOn(s.sfx));
+  }, []);
 
   useEffect(() => {
     return subscribeDriveAuth(() => {
-      setDriveConnected(isDriveConnected());
+      const connected = isDriveConnected();
+      setDriveConnected(connected);
+      setDriveHintReconnect(!connected && wasDriveConnectedPreviously());
     });
   }, []);
 
@@ -214,9 +254,9 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     };
   }, [roomCode]);
 
-  // Keep this room saved in the local Saved Rooms index whenever notes or files exist
+  // Keep this room saved in the local Saved Rooms index whenever notes, files, or title exist
   useEffect(() => {
-    if (notes.length === 0 && transfers.length === 0) return;
+    if (notes.length === 0 && transfers.length === 0 && !roomTitle) return;
 
     const latestNote = notes[0];
     const latestFile = transfers[transfers.length - 1];
@@ -228,14 +268,15 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
     upsertSavedRoom({
       roomCode,
+      title: roomTitle || undefined,
       lastActiveAt: Date.now(),
       noteCount: notes.length,
       fileCount: transfers.length,
       lastPreview,
     });
-  }, [roomCode, notes, transfers]);
+  }, [roomCode, roomTitle, notes, transfers]);
 
-  // Restore saved notes and file listing from Google Drive when connected
+  // Restore saved notes, title, and file listing from Google Drive when connected
   useEffect(() => {
     if (!driveConnected) {
       driveLoadedRef.current = false;
@@ -245,17 +286,25 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     let cancelled = false;
 
     void Promise.all([loadDriveNotes(roomCode), listDriveRoomFiles(roomCode)])
-      .then(([remoteNotes, remoteFiles]) => {
+      .then(([remotePayload, remoteFiles]) => {
         if (cancelled) return;
         driveLoadedRef.current = true;
 
-        if (remoteNotes.length > 0) {
+        if (remotePayload.roomTitle && !roomTitleRef.current) {
+          setRoomTitle(remotePayload.roomTitle);
+          saveRoomTitle(roomCode, remotePayload.roomTitle);
+        }
+
+        if (remotePayload.notes.length > 0) {
           setNotes((prev) => {
             const byId = new Map<string, NoteItem>();
             for (const n of prev) byId.set(n.id, n);
-            for (const rn of remoteNotes) {
-              if (!byId.has(rn.id)) {
+            for (const rn of remotePayload.notes) {
+              const existing = byId.get(rn.id);
+              if (!existing) {
                 byId.set(rn.id, { ...rn, sender: 'peer' });
+              } else if ((rn.updatedAt ?? 0) > (existing.updatedAt ?? 0)) {
+                byId.set(rn.id, { ...existing, text: rn.text, updatedAt: rn.updatedAt, pinned: rn.pinned });
               }
             }
             return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
@@ -312,26 +361,29 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     return () => {
       cancelled = true;
     };
-  }, [driveConnected, roomCode]);
+  }, [driveConnected, roomCode, driveSyncNonce]);
 
-  // Debounced auto-backup of notes.json to Google Drive
+  // Debounced auto-backup of notes.json + roomTitle to Google Drive
   useEffect(() => {
     if (!driveConnected || !isDriveAutoSyncEnabled() || !driveLoadedRef.current) return;
-    if (notes.length === 0) return;
+    if (notes.length === 0 && !roomTitle) return;
 
     const timer = window.setTimeout(() => {
-      const records: NoteRecord[] = notes.map(({ id, text, createdAt, pinned, device }) => ({
-        id,
-        text,
-        createdAt,
-        pinned,
-        device,
-      }));
-      void saveDriveNotes(roomCode, records).catch(() => undefined);
+      const records: NoteRecord[] = notes.map(
+        ({ id, text, createdAt, updatedAt, pinned, device }) => ({
+          id,
+          text,
+          createdAt,
+          updatedAt,
+          pinned,
+          device,
+        })
+      );
+      void saveDriveNotes(roomCode, records, roomTitle || undefined).catch(() => undefined);
     }, 900);
 
     return () => window.clearTimeout(timer);
-  }, [driveConnected, roomCode, notes]);
+  }, [driveConnected, roomCode, roomTitle, notes]);
 
   const backupTransferToDrive = useCallback(
     async (id: string, name: string, mimeType: string, blob: Blob) => {
@@ -399,46 +451,83 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     }
   };
 
-  const handleNotesAppMessage = useCallback((msg: NotesAppMessage) => {
-    switch (msg.type) {
-      case 'note-add': {
-        setNotes((prev) => {
-          if (prev.some((n) => n.id === msg.note.id)) return prev;
-          return [{ ...msg.note, sender: 'peer' }, ...prev];
-        });
-        break;
-      }
-      case 'note-pin': {
-        setNotes((prev) =>
-          prev.map((n) => (n.id === msg.id ? { ...n, pinned: msg.pinned } : n))
-        );
-        break;
-      }
-      case 'note-delete': {
-        setNotes((prev) => prev.filter((n) => n.id !== msg.id));
-        break;
-      }
-      case 'notes-sync': {
-        setNotes((prev) => {
-          const byId = new Map<string, NoteItem>();
-          for (const item of prev) {
-            byId.set(item.id, item);
+  const handleNotesAppMessage = useCallback(
+    (msg: NotesAppMessage) => {
+      switch (msg.type) {
+        case 'note-add': {
+          setNotes((prev) => {
+            if (prev.some((n) => n.id === msg.note.id)) return prev;
+            poyoSound.playEvent('note');
+            return [{ ...msg.note, sender: 'peer' }, ...prev];
+          });
+          break;
+        }
+        case 'note-edit': {
+          setNotes((prev) =>
+            prev.map((n) =>
+              n.id === msg.id
+                ? { ...n, text: msg.text, updatedAt: msg.updatedAt }
+                : n
+            )
+          );
+          break;
+        }
+        case 'note-pin': {
+          setNotes((prev) =>
+            prev.map((n) => (n.id === msg.id ? { ...n, pinned: msg.pinned } : n))
+          );
+          break;
+        }
+        case 'note-delete': {
+          setNotes((prev) => prev.filter((n) => n.id !== msg.id));
+          break;
+        }
+        case 'room-title': {
+          const clean = msg.title.trim().slice(0, 48);
+          setRoomTitle(clean);
+          saveRoomTitle(roomCode, clean);
+          break;
+        }
+        case 'notes-sync': {
+          if (msg.roomTitle && !roomTitleRef.current) {
+            setRoomTitle(msg.roomTitle);
+            saveRoomTitle(roomCode, msg.roomTitle);
           }
-          for (const incoming of msg.notes) {
-            if (!byId.has(incoming.id)) {
-              byId.set(incoming.id, { ...incoming, sender: 'peer' });
+          setNotes((prev) => {
+            const byId = new Map<string, NoteItem>();
+            for (const item of prev) {
+              byId.set(item.id, item);
             }
-          }
-          return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
-        });
-        break;
+            for (const incoming of msg.notes) {
+              const existing = byId.get(incoming.id);
+              if (!existing) {
+                byId.set(incoming.id, { ...incoming, sender: 'peer' });
+              } else if ((incoming.updatedAt ?? 0) > (existing.updatedAt ?? 0)) {
+                byId.set(incoming.id, {
+                  ...existing,
+                  text: incoming.text,
+                  updatedAt: incoming.updatedAt,
+                  pinned: incoming.pinned,
+                });
+              }
+            }
+            return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+          });
+          break;
+        }
       }
-    }
-  }, []);
+    },
+    [roomCode]
+  );
 
   useEffect(() => {
     const manager = new PeerManager(roomCode, {
       onStatusChange: (status, nextTransport) => {
+        if (prevStatusRef.current !== 'connected' && status === 'connected') {
+          poyoSound.playEvent('peer');
+          setWsPulse((n) => n + 1);
+        }
+        prevStatusRef.current = status;
         setPeerStatus(status);
         setTransport(nextTransport);
       },
@@ -462,6 +551,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             bytesTransferred: 0,
             speedMbps: 0,
             device: meta.device,
+            sha256: meta.sha256,
           },
         ]);
       },
@@ -480,9 +570,11 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           )
         );
       },
-      onIncomingFileComplete: (meta, downloadUrl, speedMbps, blob) => {
+      onIncomingFileComplete: (meta, downloadUrl, speedMbps, blob, verifiedLossless) => {
         objectUrlsRef.current.push(downloadUrl);
         fileBlobsRef.current.set(meta.id, blob);
+        poyoSound.playEvent('file');
+        setWsPulse((n) => n + 1);
         void saveFileToArchive({
           id: meta.id,
           roomCode,
@@ -503,6 +595,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                   percent: 100,
                   bytesTransferred: meta.size,
                   speedMbps,
+                  verifiedLossless,
                   downloadUrl,
                 }
               : item
@@ -574,26 +667,32 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       }
       objectUrlsRef.current = [];
     };
-  }, [roomCode, handleNotesAppMessage]);
+  }, [roomCode, handleNotesAppMessage, backupTransferToDrive]);
 
-  // Sync cached notes once a peer connects (over relay or direct P2P)
+  // Sync cached notes & room title once a peer connects
   useEffect(() => {
     if (peerStatus !== 'connected') return;
     const manager = peerRef.current;
-    if (!manager || notesRef.current.length === 0) return;
+    if (!manager) return;
+    if (notesRef.current.length === 0 && !roomTitleRef.current) return;
 
     const payload: NoteRecord[] = notesRef.current.map(
-      ({ id, text, createdAt, pinned, device }) => ({
+      ({ id, text, createdAt, updatedAt, pinned, device }) => ({
         id,
         text,
         createdAt,
+        updatedAt,
         pinned,
         device,
       })
     );
 
     const timer = window.setTimeout(() => {
-      void manager.sendNotesAppMessage({ type: 'notes-sync', notes: payload });
+      void manager.sendNotesAppMessage({
+        type: 'notes-sync',
+        notes: payload,
+        roomTitle: roomTitleRef.current || undefined,
+      });
     }, 250);
 
     return () => window.clearTimeout(timer);
@@ -659,9 +758,87 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     [localDevice, roomCode, backupTransferToDrive]
   );
 
+  // Global clipboard paste-to-beam for screenshots & copied files (Ctrl+V / Cmd+V)
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const items = event.clipboardData?.items;
+      if (!items) return;
+
+      const filesToBeam: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file') {
+          const rawFile = item.getAsFile();
+          if (rawFile) {
+            const hasMeaningfulName =
+              rawFile.name && rawFile.name !== 'image.png' && rawFile.name !== 'blob';
+            const namedFile = hasMeaningfulName
+              ? rawFile
+              : new File([rawFile], makeScreenshotName(rawFile.type), {
+                  type: rawFile.type || 'image/png',
+                });
+            filesToBeam.push(namedFile);
+          }
+        }
+      }
+
+      if (filesToBeam.length > 0) {
+        event.preventDefault();
+        queueFiles(filesToBeam);
+        setMobileTab('beam');
+        setPasteBanner(
+          filesToBeam.length === 1
+            ? `beaming ${filesToBeam[0].name}`
+            : `beaming ${filesToBeam.length} pasted files`
+        );
+        window.setTimeout(() => setPasteBanner(null), 2200);
+      }
+    };
+
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [queueFiles]);
+
+  const voice = useVoiceRecorder((audioFile) => {
+    queueFiles([audioFile]);
+  });
+
   const handleRemoveTransfer = (id: string) => {
     setTransfers((prev) => prev.filter((item) => item.id !== id));
+    fileBlobsRef.current.delete(id);
     void deleteArchivedFile(id);
+  };
+
+  const handleDownloadAll = () => {
+    const downloadable = transfers.filter(
+      (t) => t.status === 'complete' && Boolean(t.downloadUrl)
+    );
+    downloadable.forEach((item, idx) => {
+      if (!item.downloadUrl) return;
+      window.setTimeout(() => {
+        const a = document.createElement('a');
+        a.href = item.downloadUrl!;
+        a.download = item.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }, idx * 180);
+    });
+  };
+
+  const handleShareTransfer = async (item: FileTransferItem) => {
+    if (!canWebShare) return;
+    const blob = fileBlobsRef.current.get(item.id);
+    if (!blob) return;
+    const file = new File([blob], item.name, {
+      type: item.mimeType || 'application/octet-stream',
+    });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: item.name });
+      }
+    } catch {
+      // Ignore user cancel
+    }
   };
 
   const handleDragEnter = (e: DragEvent<HTMLElement>) => {
@@ -692,7 +869,16 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     setIsDragging(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       queueFiles(e.dataTransfer.files);
+      setMobileTab('beam');
     }
+  };
+
+  const handleSaveRoomTitle = () => {
+    const clean = titleDraft.trim().slice(0, 48);
+    setRoomTitle(clean);
+    saveRoomTitle(roomCode, clean);
+    setEditingTitle(false);
+    void peerRef.current?.sendNotesAppMessage({ type: 'room-title', title: clean });
   };
 
   const handleSendNote = () => {
@@ -710,6 +896,13 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     setNotes((prev) => [{ ...record, sender: 'you' }, ...prev]);
     setDraft('');
     void peerRef.current?.sendNotesAppMessage({ type: 'note-add', note: record });
+  };
+
+  const handleInsertTaskLine = () => {
+    setDraft((prev) => {
+      if (!prev) return '- [ ] ';
+      return prev.endsWith('\n') ? `${prev}- [ ] ` : `${prev}\n- [ ] `;
+    });
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -735,6 +928,43 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     }
   };
 
+  const handleStartEditNote = (note: NoteItem) => {
+    setEditingNoteId(note.id);
+    setEditNoteDraft(note.text);
+  };
+
+  const handleCommitEditNote = (id: string) => {
+    const clean = editNoteDraft.trim();
+    if (!clean) return;
+    const updatedAt = Date.now();
+    setNotes((prev) =>
+      prev.map((n) => (n.id === id ? { ...n, text: clean, updatedAt } : n))
+    );
+    setEditingNoteId(null);
+    setEditNoteDraft('');
+    void peerRef.current?.sendNotesAppMessage({
+      type: 'note-edit',
+      id,
+      text: clean,
+      updatedAt,
+    });
+  };
+
+  const handleToggleChecklist = (note: NoteItem, lineIndex: number) => {
+    const nextText = toggleChecklistInText(note.text, lineIndex);
+    if (nextText === note.text) return;
+    const updatedAt = Date.now();
+    setNotes((prev) =>
+      prev.map((n) => (n.id === note.id ? { ...n, text: nextText, updatedAt } : n))
+    );
+    void peerRef.current?.sendNotesAppMessage({
+      type: 'note-edit',
+      id: note.id,
+      text: nextText,
+      updatedAt,
+    });
+  };
+
   const handleCopyNote = async (note: NoteItem) => {
     const ok = await copyToClipboard(note.text);
     if (ok) {
@@ -742,6 +972,15 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       window.setTimeout(() => {
         setCopiedNoteId((curr) => (curr === note.id ? null : curr));
       }, 1500);
+    }
+  };
+
+  const handleShareNote = async (note: NoteItem) => {
+    if (!canWebShare) return;
+    try {
+      await navigator.share({ text: note.text });
+    } catch {
+      // Ignore cancel
     }
   };
 
@@ -762,6 +1001,30 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     void peerRef.current?.sendNotesAppMessage({ type: 'note-delete', id });
   };
 
+  const handleExportMarkdown = () => {
+    if (notes.length === 0) return;
+    const header = `# poyo · ${roomCode}${roomTitle ? ` — ${roomTitle}` : ''}\n\n`;
+    const body = [...notes]
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((n) => {
+        const ts = new Date(n.createdAt).toLocaleString();
+        const dev = n.device ? ` (${n.device})` : '';
+        const pin = n.pinned ? ' [pinned]' : '';
+        return `### ${ts} · ${n.sender}${dev}${pin}\n\n${n.text}\n`;
+      })
+      .join('\n---\n\n');
+
+    const blob = new Blob([header + body], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `poyo-${roomCode.toLowerCase()}.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const handleCopyRoomLink = async () => {
     const ok = await copyToClipboard(buildRoomUrl(roomCode));
     if (ok) {
@@ -770,19 +1033,46 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     }
   };
 
-  const sortedNotes = useMemo(() => {
-    return [...notes].sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return b.createdAt - a.createdAt;
-    });
-  }, [notes]);
+  const handleToggleSound = () => {
+    const next = poyoSound.toggleSfx();
+    setSoundOn(next);
+  };
+
+  const downloadableCount = useMemo(
+    () => transfers.filter((t) => t.status === 'complete' && Boolean(t.downloadUrl)).length,
+    [transfers]
+  );
+
+  const filteredNotes = useMemo(() => {
+    const q = noteQuery.trim().toLowerCase();
+    return [...notes]
+      .filter((note) => {
+        if (noteFilter === 'pinned' && !note.pinned) return false;
+        if (noteFilter === 'links' && !hasLinks(note.text)) return false;
+        if (noteFilter === 'tasks' && !hasChecklist(note.text)) return false;
+        if (q && !note.text.toLowerCase().includes(q)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.createdAt - a.createdAt;
+      });
+  }, [notes, noteFilter, noteQuery]);
 
   return (
-    <div className="h-dvh flex flex-col bg-[#fcfcfb] text-[#141413] overflow-hidden">
+    <div
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative h-dvh flex flex-col bg-[#fcfcfb] text-[#141413] overflow-hidden"
+    >
+      <ArchitecturalField variant="workspace" pulseNonce={wsPulse} />
+
       {/* Top Strip: Fixed 48px height, bottom 1px hairline */}
-      <header className="h-12 shrink-0 border-b border-[#141413] px-4 md:px-6 grid grid-cols-3 items-center">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="font-sans font-medium text-base lowercase tracking-[-0.03em] select-none">
+      <header className="relative z-10 h-12 shrink-0 border-b border-[#141413] bg-[#fcfcfb]/90 px-4 md:px-6 grid grid-cols-3 items-center">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-sans font-medium text-base lowercase tracking-[-0.03em] select-none shrink-0">
             poyo
           </span>
           <span className="text-[rgba(20,20,19,0.25)] select-none">/</span>
@@ -794,48 +1084,69 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           >
             {copiedRoom ? 'copied' : roomCode}
           </button>
+          <button
+            type="button"
+            onClick={() => setQrOpen(true)}
+            title="Show QR code to pair another device"
+            className="font-mono text-[11px] text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer shrink-0"
+          >
+            qr
+          </button>
         </div>
 
         <div className="flex items-center justify-center">
           {peerStatus === 'connected' ? (
-            <span
-              className="font-mono text-xs tabular flex items-center gap-1.5"
+            <button
+              type="button"
+              onClick={() => {
+                if (transport !== 'p2p') peerRef.current?.retryConnection();
+              }}
+              className="font-mono text-xs tabular flex items-center gap-1.5 cursor-pointer"
               title={
                 transport === 'p2p'
                   ? e2eEncrypted
                     ? 'Direct P2P · AES-GCM 256-bit E2E'
                     : 'Direct P2P · WebRTC DTLS'
-                  : 'Encrypted relay active · establishing direct P2P'
+                  : 'Encrypted relay active · click to retry direct P2P'
               }
             >
               <span className="text-[#d9381e] leading-none">■</span>
               <span className="text-[#141413]">1 peer</span>
-            </span>
+            </button>
           ) : (
-            <span
-              className="font-mono text-xs tabular text-[#6b6b66] flex items-center gap-1.5"
+            <button
+              type="button"
+              onClick={() => peerRef.current?.retryConnection()}
+              className="font-mono text-xs tabular text-[#6b6b66] hover:text-[#141413] flex items-center gap-1.5 cursor-pointer"
               title={
                 signalingMode === 'relay'
-                  ? 'Zero-server WSS signaling relay active'
+                  ? 'Zero-server WSS relay active · click to re-ping room'
                   : signalingMode === 'local'
-                    ? 'Local BroadcastChannel fallback active'
-                    : 'Connected to signaling server'
+                    ? 'Local BroadcastChannel active · click to retry'
+                    : 'Signaling server connected · click to re-ping'
               }
             >
               <span className="leading-none">□</span>
               <span>{peerStatus === 'connecting' ? 'connecting' : 'waiting'}</span>
-            </span>
+            </button>
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-3 md:gap-4">
+        <div className="flex items-center justify-end gap-2.5 md:gap-4">
+          <div className="hidden md:flex items-center">
+            <AmbientToggle compact />
+          </div>
           <button
             type="button"
             onClick={() => setDriveOpen(true)}
             className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
             title="Google Drive cloud backup"
           >
-            {driveConnected ? 'drive ✓' : 'drive'}
+            {driveConnected
+              ? 'drive ✓'
+              : driveHintReconnect
+                ? 'drive!'
+                : 'drive'}
           </button>
           <button
             type="button"
@@ -855,7 +1166,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
               'update ↻'
             ) : (
               <>
-                <span className="hidden sm:inline">refresh </span>
+                <span className="hidden lg:inline">refresh </span>
                 <span aria-hidden="true">↻</span>
               </>
             )}
@@ -864,7 +1175,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             <button
               type="button"
               onClick={() => setInstallOpen(true)}
-              className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+              className="hidden sm:inline font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
               title="Install poyo on mobile or desktop"
             >
               install
@@ -883,7 +1194,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       {/* Mobile Tab Bar */}
       <nav
         aria-label="Workspace panels"
-        className="md:hidden h-10 shrink-0 grid grid-cols-2 border-b border-[#141413]"
+        className="relative z-10 md:hidden h-10 shrink-0 grid grid-cols-2 border-b border-[#141413] bg-[#fcfcfb]/95"
       >
         <button
           type="button"
@@ -896,6 +1207,9 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
         >
           <span className="tabular">01</span>
           <span>beam</span>
+          {transfers.length > 0 && (
+            <span className="tabular opacity-70">({transfers.length})</span>
+          )}
         </button>
         <button
           type="button"
@@ -908,37 +1222,85 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
         >
           <span className="tabular">02</span>
           <span>notes</span>
+          {notes.length > 0 && (
+            <span className="tabular opacity-70">({notes.length})</span>
+          )}
         </button>
       </nav>
 
       {/* Two-Column Architectural Grid */}
-      <main className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2">
+      <main className="relative z-10 flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2">
         {/* Column 01: beam */}
         <section
-          onDragEnter={handleDragEnter}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
           className={`${
             mobileTab === 'beam' ? 'flex' : 'hidden'
           } md:flex flex-col min-h-0 md:border-r md:border-[#141413] transition-colors ${
-            isDragging ? 'bg-[#141413]/[0.05]' : 'bg-[#fcfcfb]'
+            isDragging ? 'bg-[#141413]/[0.06]' : 'bg-[#fcfcfb]/82'
           }`}
         >
-          {/* Desktop column header */}
-          <div className="hidden md:flex h-10 shrink-0 items-center justify-between px-6 border-b border-[#141413]">
+          {/* Beam Header Strip */}
+          <div className="flex h-10 shrink-0 items-center justify-between px-4 md:px-6 border-b border-[#141413]">
             <div className="flex items-baseline gap-2.5">
               <span className="font-mono text-xs tabular text-[#6b6b66]">01</span>
               <h2 className="font-sans text-sm font-medium lowercase tracking-tight">
                 beam
               </h2>
+              <span className="hidden sm:inline font-mono text-[11px] tabular text-[#6b6b66]">
+                {transfers.length > 0 ? `· ${formatIndex(transfers.length)} lossless` : '· lossless'}
+              </span>
             </div>
-            <span className="font-mono text-[11px] tabular text-[#6b6b66]">
-              {transfers.length > 0
-                ? `${formatIndex(transfers.length)} files · lossless`
-                : 'original quality · lossless'}
-            </span>
+
+            <div className="flex items-center gap-3.5 font-mono text-[11px]">
+              {voice.isSupported &&
+                (voice.isRecording ? (
+                  <div className="flex items-center gap-2.5">
+                    <span className="tabular flex items-center gap-1.5 text-[#141413]">
+                      <span className="text-[#d9381e]">■</span>
+                      <span>{formatDuration(voice.elapsedSec)}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={voice.stopRecording}
+                      className="text-[#141413] underline underline-offset-4 cursor-pointer"
+                    >
+                      send voice
+                    </button>
+                    <button
+                      type="button"
+                      onClick={voice.cancelRecording}
+                      className="text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void voice.startRecording()}
+                    title="Record a lossless voice memo and beam it"
+                    className="text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                  >
+                    rec voice
+                  </button>
+                ))}
+
+              {downloadableCount >= 2 && (
+                <button
+                  type="button"
+                  onClick={handleDownloadAll}
+                  className="text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                >
+                  download all
+                </button>
+              )}
+            </div>
           </div>
+
+          {voice.error && (
+            <div className="shrink-0 px-4 md:px-6 py-1.5 border-b border-[rgba(20,20,19,0.2)] font-mono text-[11px] text-[#6b6b66]">
+              {voice.error}
+            </div>
+          )}
 
           <input
             ref={fileInputRef}
@@ -958,18 +1320,24 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             type="button"
             onClick={() => fileInputRef.current?.click()}
             className={`w-full shrink-0 border-b border-[#141413] px-6 text-center cursor-pointer hover:bg-[#141413]/[0.03] focus:outline-none ${
-              transfers.length === 0 ? 'flex-1 flex flex-col items-center justify-center' : 'py-9'
+              transfers.length === 0
+                ? 'flex-1 flex flex-col items-center justify-center'
+                : 'py-8'
             }`}
           >
             <span className="font-mono text-xs text-[#141413] tracking-tight">
-              {isDragging ? 'release to beam' : 'drop files or click to select'}
+              {pasteBanner
+                ? pasteBanner
+                : isDragging
+                  ? 'release anywhere to beam'
+                  : 'drop files, click to select, or paste screenshot (ctrl+v)'}
             </span>
             <span className="mt-2 block font-mono text-[11px] text-[#6b6b66]">
               {transport === 'p2p'
-                ? 'bit-for-bit original quality · no compression'
+                ? 'bit-for-bit original quality · sha-256 verified'
                 : peerStatus === 'connected'
                   ? 'linking direct p2p channel for lossless files…'
-                  : 'waiting for peer · files queue automatically'}
+                  : 'waiting for peer · files queue & save locally'}
             </span>
           </button>
 
@@ -982,6 +1350,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                   const hasMediaUrl = Boolean(item.downloadUrl);
                   const isImage = hasMediaUrl && isImageMime(item.mimeType, item.name);
                   const isVideo = hasMediaUrl && isVideoMime(item.mimeType, item.name);
+                  const isAudio = hasMediaUrl && isAudioMime(item.mimeType, item.name);
                   const mediaKind: 'image' | 'video' | null = isImage
                     ? 'image'
                     : isVideo
@@ -1031,7 +1400,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                         </div>
                       )}
 
-                      {/* Original-resolution lossless image/video inline preview */}
+                      {/* Original-resolution lossless image/video/audio inline preview */}
                       {isImage && item.downloadUrl && (
                         <div className="mt-3">
                           <button
@@ -1061,6 +1430,17 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                         </div>
                       )}
 
+                      {isAudio && item.downloadUrl && (
+                        <div className="mt-3">
+                          <audio
+                            src={item.downloadUrl}
+                            controls
+                            preload="metadata"
+                            className="w-full h-9"
+                          />
+                        </div>
+                      )}
+
                       {item.status === 'complete' && (
                         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular text-[#6b6b66]">
                           <span>
@@ -1072,7 +1452,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                                   ? `${item.direction === 'out' ? 'sent' : 'received'} · backing up to drive…`
                                   : item.driveSyncState === 'saved'
                                     ? `${item.direction === 'out' ? 'sent' : 'received'} · saved to drive`
-                                    : `${item.direction === 'out' ? 'sent' : 'received'} · original quality`}
+                                    : `${item.direction === 'out' ? 'sent' : 'received'} · ${item.verifiedLossless ? 'verified lossless' : 'original quality'}`}
                             {item.speedMbps > 0 && item.driveSyncState !== 'remote'
                               ? ` · ${formatSpeed(item.speedMbps)}`
                               : ''}
@@ -1125,6 +1505,15 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                                 preview
                               </button>
                             )}
+                            {canWebShare && fileBlobsRef.current.has(item.id) && (
+                              <button
+                                type="button"
+                                onClick={() => void handleShareTransfer(item)}
+                                className="sm:hidden text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                              >
+                                share
+                              </button>
+                            )}
                             {item.downloadUrl && (
                               <a
                                 href={item.downloadUrl}
@@ -1163,19 +1552,69 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
         <section
           className={`${
             mobileTab === 'notes' ? 'flex' : 'hidden'
-          } md:flex flex-col min-h-0 bg-[#fcfcfb]`}
+          } md:flex flex-col min-h-0 bg-[#fcfcfb]/88`}
         >
-          {/* Desktop column header */}
-          <div className="hidden md:flex h-10 shrink-0 items-center justify-between px-6 border-b border-[#141413]">
-            <div className="flex items-baseline gap-2.5">
-              <span className="font-mono text-xs tabular text-[#6b6b66]">02</span>
-              <h2 className="font-sans text-sm font-medium lowercase tracking-tight">
+          {/* Notes Header Strip with Editable Room Name, Export & Sound Toggle */}
+          <div className="flex h-10 shrink-0 items-center justify-between gap-3 px-4 md:px-6 border-b border-[#141413]">
+            <div className="flex items-baseline gap-2.5 min-w-0">
+              <span className="font-mono text-xs tabular text-[#6b6b66] shrink-0">02</span>
+              <h2 className="font-sans text-sm font-medium lowercase tracking-tight shrink-0">
                 notes
               </h2>
+              {editingTitle ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSaveRoomTitle();
+                  }}
+                  className="flex items-center gap-1.5 min-w-0"
+                >
+                  <input
+                    type="text"
+                    value={titleDraft}
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onBlur={handleSaveRoomTitle}
+                    placeholder="room label…"
+                    autoFocus
+                    maxLength={48}
+                    className="w-32 sm:w-44 bg-transparent border-b border-[#141413] font-mono text-[11px] text-[#141413] focus:outline-none"
+                  />
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTitleDraft(roomTitle);
+                    setEditingTitle(true);
+                  }}
+                  title="Name this saved room"
+                  className="font-mono text-[11px] text-[#6b6b66] hover:text-[#141413] truncate cursor-pointer"
+                >
+                  {roomTitle ? `· ${roomTitle}` : '· name room'}
+                </button>
+              )}
             </div>
-            <span className="font-mono text-[11px] tabular text-[#6b6b66]">
-              {notes.length > 0 ? `${formatIndex(notes.length)} entries` : 'synced clipboard'}
-            </span>
+
+            <div className="flex items-center gap-3 font-mono text-[11px] shrink-0">
+              {notes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportMarkdown}
+                  title="Export room notes as Markdown (.md)"
+                  className="text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                >
+                  export .md
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleToggleSound}
+                title="Toggle subtle notification chime"
+                className="text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+              >
+                {soundOn ? 'sfx' : 'muted'}
+              </button>
+            </div>
           </div>
 
           {/* Top Composer */}
@@ -1185,17 +1624,24 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleComposerKeyDown}
               rows={3}
-              placeholder="paste text, link, or note…"
+              placeholder="paste text, link, checklist (- [ ] task), or ```code```…"
               className="w-full bg-transparent resize-none text-sm leading-relaxed text-[#141413] placeholder:text-[#6b6b66] focus:outline-none"
             />
             <div className="mt-2 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3.5">
                 <button
                   type="button"
                   onClick={() => void handlePasteClipboard()}
                   className="font-mono text-xs text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
                 >
                   paste clipboard
+                </button>
+                <button
+                  type="button"
+                  onClick={handleInsertTaskLine}
+                  className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                >
+                  + task
                 </button>
                 {clipboardError && (
                   <span className="font-mono text-[11px] text-[#6b6b66]">
@@ -1214,66 +1660,164 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             </div>
           </div>
 
+          {/* Search & Filter Strip */}
+          {notes.length > 0 && (
+            <div className="shrink-0 px-4 md:px-6 py-2 border-b border-[rgba(20,20,19,0.2)] flex flex-wrap items-center justify-between gap-2">
+              <input
+                type="text"
+                value={noteQuery}
+                onChange={(e) => setNoteQuery(e.target.value)}
+                placeholder="filter notes…"
+                className="flex-1 min-w-[120px] bg-transparent font-mono text-xs text-[#141413] placeholder:text-[#6b6b66] focus:outline-none"
+              />
+              <div className="flex items-center gap-3 font-mono text-[11px]">
+                {(['all', 'pinned', 'links', 'tasks'] as NoteFilter[]).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setNoteFilter(tab)}
+                    className={`cursor-pointer ${
+                      noteFilter === tab
+                        ? 'text-[#141413] underline underline-offset-4'
+                        : 'text-[#6b6b66] hover:text-[#141413]'
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Live Synced Listing */}
           <div className="flex-1 min-h-0 overflow-y-auto">
-            {sortedNotes.length === 0 ? (
+            {notes.length === 0 ? (
               <div className="h-full flex items-center justify-center px-6">
                 <p className="font-mono text-xs text-[#6b6b66]">
                   no notes yet · ctrl+enter to send
                 </p>
               </div>
+            ) : filteredNotes.length === 0 ? (
+              <div className="h-full flex items-center justify-center px-6">
+                <p className="font-mono text-xs text-[#6b6b66]">
+                  no matching notes
+                </p>
+              </div>
             ) : (
               <ul>
-                {sortedNotes.map((note) => (
-                  <li
-                    key={note.id}
-                    className="px-4 md:px-6 py-4 border-b border-[rgba(20,20,19,0.2)]"
-                  >
-                    <div className="flex items-center justify-between gap-4 mb-2 font-mono text-[11px] tabular">
-                      <div className="flex items-center gap-2 text-[#6b6b66]">
-                        <span>{formatTimestamp(note.createdAt)}</span>
-                        <span>·</span>
-                        <DeviceIcon device={note.device} />
-                        <span className="text-[#141413]">{note.sender}</span>
-                        {note.pinned && (
-                          <>
-                            <span>·</span>
-                            <span className="text-[#141413]">pinned</span>
-                          </>
-                        )}
+                {filteredNotes.map((note) => {
+                  const isEditing = editingNoteId === note.id;
+                  return (
+                    <li
+                      key={note.id}
+                      className="px-4 md:px-6 py-4 border-b border-[rgba(20,20,19,0.2)]"
+                    >
+                      <div className="flex items-center justify-between gap-4 mb-2 font-mono text-[11px] tabular">
+                        <div className="flex items-center gap-2 text-[#6b6b66]">
+                          <span>{formatTimestamp(note.createdAt)}</span>
+                          <span>·</span>
+                          <DeviceIcon device={note.device} />
+                          <span className="text-[#141413]">{note.sender}</span>
+                          {note.updatedAt && <span>· edited</span>}
+                          {note.pinned && (
+                            <>
+                              <span>·</span>
+                              <span className="text-[#141413]">pinned</span>
+                            </>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-3 text-[#141413]">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyNote(note)}
+                            className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                          >
+                            {copiedNoteId === note.id ? 'copied' : 'copy'}
+                          </button>
+                          {canWebShare && (
+                            <button
+                              type="button"
+                              onClick={() => void handleShareNote(note)}
+                              className="sm:hidden text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                            >
+                              share
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isEditing
+                                ? setEditingNoteId(null)
+                                : handleStartEditNote(note)
+                            }
+                            className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                          >
+                            {isEditing ? 'cancel' : 'edit'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePin(note)}
+                            className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                          >
+                            {note.pinned ? 'unpin' : 'pin'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteNote(note.id)}
+                            aria-label="Delete note"
+                            className="text-[#6b6b66] hover:text-[#141413] cursor-pointer px-0.5"
+                          >
+                            ×
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="flex items-center gap-3.5 text-[#141413]">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyNote(note)}
-                          className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
-                        >
-                          {copiedNoteId === note.id ? 'copied' : 'copy'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleTogglePin(note)}
-                          className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
-                        >
-                          {note.pinned ? 'unpin' : 'pin'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteNote(note.id)}
-                          aria-label="Delete note"
-                          className="text-[#6b6b66] hover:text-[#141413] cursor-pointer px-0.5"
-                        >
-                          ×
-                        </button>
-                      </div>
-                    </div>
-
-                    <p className="text-sm leading-relaxed text-[#141413] whitespace-pre-wrap break-words select-text">
-                      {renderLinkedText(note.text)}
-                    </p>
-                  </li>
-                ))}
+                      {isEditing ? (
+                        <div className="space-y-2">
+                          <textarea
+                            value={editNoteDraft}
+                            onChange={(e) => setEditNoteDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                e.preventDefault();
+                                handleCommitEditNote(note.id);
+                              } else if (e.key === 'Escape') {
+                                setEditingNoteId(null);
+                              }
+                            }}
+                            rows={Math.min(8, Math.max(2, editNoteDraft.split('\n').length))}
+                            autoFocus
+                            className="w-full bg-transparent border border-[#141413] p-2.5 text-sm leading-relaxed text-[#141413] focus:outline-none resize-y"
+                          />
+                          <div className="flex items-center justify-end gap-3 font-mono text-xs">
+                            <button
+                              type="button"
+                              onClick={() => setEditingNoteId(null)}
+                              className="text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                            >
+                              cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCommitEditNote(note.id)}
+                              className="h-7 px-3.5 bg-[#141413] text-[#fcfcfb] cursor-pointer hover:bg-[#141413]/90"
+                            >
+                              save
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <NoteBody
+                          text={note.text}
+                          onToggleChecklistLine={(lineIndex) =>
+                            handleToggleChecklist(note, lineIndex)
+                          }
+                        />
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -1281,7 +1825,17 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       </main>
 
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} />
-      <DriveModal open={driveOpen} onClose={() => setDriveOpen(false)} />
+      <DriveModal
+        open={driveOpen}
+        onClose={() => setDriveOpen(false)}
+        onSyncNow={() => setDriveSyncNonce((n) => n + 1)}
+      />
+      <RoomQrModal
+        open={qrOpen}
+        roomCode={roomCode}
+        roomTitle={roomTitle || undefined}
+        onClose={() => setQrOpen(false)}
+      />
       <MediaPreviewModal
         item={previewTarget?.item ?? null}
         kind={previewTarget?.kind ?? null}

@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import { useAppUpdate } from '../hooks/useAppUpdate';
 import { usePwaInstall } from '../hooks/usePwaInstall';
 import { PeerManager } from '../p2p/peerManager';
 import type {
@@ -131,6 +132,11 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [isDragging, setIsDragging] = useState<boolean>(false);
+
+  const hasActiveTransfer = transfers.some(
+    (t) => t.status === 'transferring' || t.status === 'queued'
+  );
+  const { isRefreshing, updatePending, refreshApp } = useAppUpdate(hasActiveTransfer);
 
   const [notes, setNotes] = useState<NoteItem[]>(() => loadCachedNotes(roomCode));
   const [draft, setDraft] = useState<string>('');
@@ -540,7 +546,30 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-4">
+        <div className="flex items-center justify-end gap-3 md:gap-4">
+          <button
+            type="button"
+            onClick={refreshApp}
+            disabled={isRefreshing}
+            title={
+              updatePending
+                ? 'New version ready — click to update'
+                : 'Check for updates and refresh'
+            }
+            aria-label="Refresh app"
+            className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer disabled:opacity-40"
+          >
+            {isRefreshing ? (
+              '…'
+            ) : updatePending ? (
+              'update ↻'
+            ) : (
+              <>
+                <span className="hidden sm:inline">refresh </span>
+                <span aria-hidden="true">↻</span>
+              </>
+            )}
+          </button>
           {!isStandalone && (
             <button
               type="button"

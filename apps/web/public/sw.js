@@ -1,11 +1,14 @@
-const CACHE_NAME = 'poyo-app-v2';
+const CACHE_NAME = 'poyo-app-__POYO_BUILD_VERSION__';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) =>
-      cache.addAll(['./', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'])
-    ).catch(() => undefined)
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        cache.addAll(['./manifest.json', './icon.svg', './icon-192.png', './icon-512.png'])
+      )
+      .catch(() => undefined)
   );
 });
 
@@ -20,14 +23,42 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // Never cache external signaling relays or cross-origin traffic
   if (url.origin !== self.location.origin) return;
 
+  // Never cache version.json or sw.js so auto-update checks are always fresh
+  if (url.pathname.endsWith('/version.json') || url.pathname.endsWith('/sw.js')) {
+    event.respondWith(fetch(req, { cache: 'no-store' }));
+    return;
+  }
+
+  // Always network-first (no-store) for HTML navigations so installed PWAs pick up updates immediately
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req, { cache: 'no-store' })
+        .then((response) => {
+          if (response && response.status === 200) {
+            const copy = response.clone();
+            void caches.open(CACHE_NAME).then((cache) => cache.put('./', copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match('./'))
+    );
+    return;
+  }
+
+  // Network-first for static assets with offline fallback
   event.respondWith(
     fetch(req)
       .then((response) => {

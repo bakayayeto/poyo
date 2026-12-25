@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
+import { useAppUpdate } from '../hooks/useAppUpdate';
 import { usePwaInstall } from '../hooks/usePwaInstall';
 import { buildRoomUrl, generateRoomCode, normalizeRoomCode } from '../utils/format';
 import { InstallModal } from './InstallModal';
@@ -15,6 +16,7 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
   const [installOpen, setInstallOpen] = useState<boolean>(false);
 
   const { isStandalone } = usePwaInstall();
+  const { isRefreshing, refreshApp } = useAppUpdate(false);
 
   const normalized = normalizeRoomCode(roomCode);
   const canEnter = normalized.length >= 2;
@@ -117,15 +119,26 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
         <p className="font-mono text-[11px] text-[#6b6b66] tracking-tight">
           webrtc encrypted · direct peer-to-peer · no cloud storage
         </p>
-        {!isStandalone && (
+        <div className="flex items-center gap-4">
           <button
             type="button"
-            onClick={() => setInstallOpen(true)}
-            className="font-mono text-[11px] text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+            onClick={refreshApp}
+            disabled={isRefreshing}
+            title="Check for updates and refresh"
+            className="font-mono text-[11px] text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer disabled:opacity-40"
           >
-            install app ↓
+            {isRefreshing ? 'updating…' : 'refresh ↻'}
           </button>
-        )}
+          {!isStandalone && (
+            <button
+              type="button"
+              onClick={() => setInstallOpen(true)}
+              className="font-mono text-[11px] text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+            >
+              install app ↓
+            </button>
+          )}
+        </div>
       </footer>
 
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} />

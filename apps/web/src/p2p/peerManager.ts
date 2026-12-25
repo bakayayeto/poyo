@@ -11,8 +11,11 @@ import type {
 } from '../types';
 import { detectDeviceType, generateId } from '../utils/format';
 import {
+  computeBlobSha256,
+  decryptBase64ToBytes,
   decryptString,
   deriveRoomKey,
+  encryptBytesToBase64,
   encryptString,
   exportKeyBase64,
   generateEphemeralKey,
@@ -23,43 +26,82 @@ import {
   BUFFERED_LOW_THRESHOLD,
   FileReceiver,
   sendFileOverChannel,
+  type FileWritableHandle,
   type TransferProgress,
 } from './fileTransfer';
 import { MqttRelay } from './mqttRelay';
 
 export interface PeerManagerCallbacks {
-  onStatusChange: (status: PeerStatus, transport: ConnectionTransport) => void;
+  onStatusChange: (
+    status: PeerStatus,
+    transport: ConnectionTransport,
+    peerCount: number
+  ) => void;
   onSignalingModeChange: (mode: SignalingMode) => void;
   onEncryptionChange: (enabled: boolean) => void;
   onNotesMessage: (message: NotesAppMessage) => void;
-  onIncomingFileStart: (meta: FileMetaPayload) => void;
+  onIncomingFileStart: (meta: FileMetaPayload, viaRelay: boolean) => void;
   onIncomingFileProgress: (progress: TransferProgress) => void;
   onIncomingFileComplete: (
     meta: FileMetaPayload,
-    downloadUrl: string,
+    downloadUrl: string | undefined,
     speedMbps: number,
-    blob: Blob,
-    verifiedLossless: boolean
+    blob: Blob | undefined,
+    verifiedLossless: boolean,
+    streamedToDisk: boolean,
+    viaRelay: boolean
   ) => void;
   onIncomingFileError: (id: string, message: string) => void;
   onOutgoingFileProgress: (progress: TransferProgress) => void;
-  onOutgoingFileComplete: (id: string) => void;
+  onOutgoingFileComplete: (id: string, viaRelay: boolean) => void;
   onOutgoingFileError: (id: string, message: string) => void;
+  requestDiskWriter?: (meta: FileMetaPayload) => Promise<FileWritableHandle | null>;
 }
 
 interface OutgoingQueueItem {
   id: string;
   file: File;
+  startOffset?: number;
+  targetPeerId?: string;
+}
+
+interface PeerSlot {
+  peerId: string;
+  pc: RTCPeerConnection | null;
+  filesChannel: RTCDataChannel | null;
+  notesChannel: RTCDataChannel | null;
+  isInitiator: boolean;
+  pendingIceCandidates: RTCIceCandidateInit[];
+  e2eKey: CryptoKey | null;
+  e2eActive: boolean;
+  remoteSupportsCrypto: boolean;
+  handshakeSent: boolean;
+  fileReceiver: FileReceiver;
+  seenViaRelay: boolean;
+  lastSeenAt: number;
+}
+
+interface IncomingRelayFile {
+  meta: FileMetaPayload;
+  chunks: Map<number, Uint8Array<ArrayBuffer>>;
+  totalChunks: number;
+  receivedBytes: number;
+  startedAt: number;
 }
 
 const DISCOVERY_INTERVAL_MS = 3500;
 const ICE_GATHER_WAIT_MS = 1000;
+const RELAY_PEER_TTL_MS = 22_000;
+const RELAY_FILE_MAX_BYTES = 2 * 1024 * 1024; // 2 MB encrypted relay fallback for strict cellular NATs
+const RELAY_CHUNK_BYTES = 44 * 1024; // 44 KB raw -> ~60 KB base64 (safe for MQTT brokers)
 
 function buildIceServers(): RTCIceServer[] {
   const servers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
+    { urls: 'stun:stun4.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
   ];
 
@@ -139,23 +181,15 @@ export class PeerManager {
   private signalingMode: SignalingMode = 'ws';
   private seenMsgIds = new Set<string>();
 
-  private pc: RTCPeerConnection | null = null;
-  private filesChannel: RTCDataChannel | null = null;
-  private notesChannel: RTCDataChannel | null = null;
-  private remotePeerId: string | null = null;
-  private relayPeerDetected = false;
-  private isInitiator = false;
-  private pendingIceCandidates: RTCIceCandidateInit[] = [];
+  // Multi-peer mesh: supports 2, 3, 4+ simultaneous devices in a room
+  private peers = new Map<string, PeerSlot>();
   private pendingNotesQueue: NotesAppMessage[] = [];
-
   private roomKeyPromise: Promise<CryptoKey | null>;
-  private e2eKey: CryptoKey | null = null;
-  private e2eActive = false;
-  private remoteSupportsCrypto = false;
-  private handshakeSent = false;
 
-  private readonly fileReceiver: FileReceiver;
+  // Outgoing queue + recent sent files map (enables byte-offset resumable transfers)
   private outgoingQueue: OutgoingQueueItem[] = [];
+  private sentFilesById = new Map<string, File>();
+  private incomingRelayFiles = new Map<string, IncomingRelayFile>();
   private isSendingFiles = false;
   private destroyed = false;
 
@@ -166,28 +200,10 @@ export class PeerManager {
     this.deviceType = detectDeviceType();
     this.callbacks = callbacks;
     this.roomKeyPromise = deriveRoomKey(this.roomId);
-
-    this.fileReceiver = new FileReceiver(
-      () => (this.e2eActive ? this.e2eKey : null),
-      {
-        onStart: (meta) => this.callbacks.onIncomingFileStart(meta),
-        onProgress: (progress) => this.callbacks.onIncomingFileProgress(progress),
-        onComplete: (meta, downloadUrl, speedMbps, blob, verifiedLossless) =>
-          this.callbacks.onIncomingFileComplete(
-            meta,
-            downloadUrl,
-            speedMbps,
-            blob,
-            verifiedLossless
-          ),
-        onError: (id, message) => this.callbacks.onIncomingFileError(id, message),
-      }
-    );
   }
 
   connect(): void {
     this.destroyed = false;
-    this.relayPeerDetected = false;
     this.emitStatus();
 
     document.addEventListener('visibilitychange', this.handleVisibilityOrOnline);
@@ -224,7 +240,10 @@ export class PeerManager {
 
     this.sendSignal({ type: 'leave', roomId: this.roomId, peerId: this.peerId });
 
-    this.cleanupPeerConnection();
+    for (const slot of this.peers.values()) {
+      this.cleanupPeerSlot(slot, true);
+    }
+    this.peers.clear();
 
     if (this.ws) {
       this.ws.onopen = null;
@@ -250,13 +269,20 @@ export class PeerManager {
 
     this.outgoingQueue = [];
     this.pendingNotesQueue = [];
+    this.sentFilesById.clear();
+    this.incomingRelayFiles.clear();
     this.isSendingFiles = false;
-    this.relayPeerDetected = false;
     this.seenMsgIds.clear();
-    this.fileReceiver.reset();
   }
 
   enqueueFiles(items: OutgoingQueueItem[]): void {
+    for (const item of items) {
+      this.sentFilesById.set(item.id, item.file);
+      if (this.sentFilesById.size > 12) {
+        const oldest = this.sentFilesById.keys().next().value;
+        if (oldest) this.sentFilesById.delete(oldest);
+      }
+    }
     this.outgoingQueue.push(...items);
     void this.drainOutgoingQueue();
   }
@@ -266,54 +292,167 @@ export class PeerManager {
     if (this.mqttRelay) {
       this.mqttRelay.ensureConnected();
     }
-    if (!this.isP2PReady()) {
-      this.cleanupPeerConnection();
-      this.emitStatus();
-      this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
+    for (const slot of this.peers.values()) {
+      if (!this.isSlotP2PReady(slot)) {
+        this.cleanupPeerSlot(slot, false);
+      }
     }
+    this.emitStatus();
+    this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
   }
 
-  async sendNotesAppMessage(message: NotesAppMessage): Promise<void> {
-    const isP2POpen = this.notesChannel?.readyState === 'open';
-
-    if (isP2POpen && this.notesChannel) {
-      await this.sendDirectNotesMessage(this.notesChannel, message);
+  async sendNotesAppMessage(message: NotesAppMessage, targetPeerId?: string): Promise<void> {
+    if (targetPeerId) {
+      const slot = this.peers.get(targetPeerId);
+      if (slot?.notesChannel?.readyState === 'open') {
+        await this.sendDirectNotesMessage(slot, message);
+      }
       return;
     }
 
-    if (
+    const openP2PSlots = Array.from(this.peers.values()).filter(
+      (s) => s.notesChannel?.readyState === 'open'
+    );
+    const hasRelayOnlyPeers = Array.from(this.peers.values()).some(
+      (s) => s.seenViaRelay && s.notesChannel?.readyState !== 'open'
+    );
+
+    await Promise.all(
+      openP2PSlots.map((slot) => this.sendDirectNotesMessage(slot, message))
+    );
+
+    const isSyncableNoteAction =
       message.type === 'note-add' ||
       message.type === 'note-edit' ||
       message.type === 'note-pin' ||
       message.type === 'note-delete' ||
       message.type === 'notes-sync' ||
-      message.type === 'room-title'
-    ) {
-      if (this.pendingNotesQueue.length < 100) {
+      message.type === 'room-title' ||
+      message.type === 'drive-file-shared';
+
+    if (isSyncableNoteAction && (openP2PSlots.length === 0 || hasRelayOnlyPeers)) {
+      if (openP2PSlots.length === 0 && this.pendingNotesQueue.length < 100) {
         this.pendingNotesQueue.push(message);
       }
       await this.sendNoteOverRelay(message);
     }
   }
 
+  private getOrCreatePeerSlot(remotePeerId: string): PeerSlot {
+    let slot = this.peers.get(remotePeerId);
+    if (slot) {
+      slot.lastSeenAt = Date.now();
+      return slot;
+    }
+
+    const slotRef: { current: PeerSlot | null } = { current: null };
+
+    const receiver = new FileReceiver(
+      () => {
+        const s = slotRef.current;
+        return s && s.e2eActive ? s.e2eKey : null;
+      },
+      {
+        onStart: (meta) => this.callbacks.onIncomingFileStart(meta, false),
+        onProgress: (progress) => this.callbacks.onIncomingFileProgress(progress),
+        onComplete: (meta, downloadUrl, speedMbps, blob, verifiedLossless, streamedToDisk) =>
+          this.callbacks.onIncomingFileComplete(
+            meta,
+            downloadUrl,
+            speedMbps,
+            blob,
+            verifiedLossless,
+            streamedToDisk,
+            false
+          ),
+        onError: (id, message) => this.callbacks.onIncomingFileError(id, message),
+        requestDiskWriter: this.callbacks.requestDiskWriter,
+      }
+    );
+
+    slot = {
+      peerId: remotePeerId,
+      pc: null,
+      filesChannel: null,
+      notesChannel: null,
+      isInitiator: false,
+      pendingIceCandidates: [],
+      e2eKey: null,
+      e2eActive: false,
+      remoteSupportsCrypto: false,
+      handshakeSent: false,
+      fileReceiver: receiver,
+      seenViaRelay: false,
+      lastSeenAt: Date.now(),
+    };
+    slotRef.current = slot;
+    this.peers.set(remotePeerId, slot);
+    return slot;
+  }
+
+  private isSlotP2PReady(slot: PeerSlot): boolean {
+    return (
+      slot.filesChannel?.readyState === 'open' &&
+      slot.notesChannel?.readyState === 'open'
+    );
+  }
+
+  private emitStatus(): void {
+    const now = Date.now();
+    let p2pCount = 0;
+    let relayCount = 0;
+    let connectingCount = 0;
+    let anyE2E = false;
+
+    for (const [id, slot] of this.peers.entries()) {
+      if (this.isSlotP2PReady(slot)) {
+        p2pCount += 1;
+        if (slot.e2eActive) anyE2E = true;
+      } else if (slot.seenViaRelay && now - slot.lastSeenAt < RELAY_PEER_TTL_MS) {
+        relayCount += 1;
+      } else if (slot.pc && slot.pc.connectionState !== 'failed' && slot.pc.connectionState !== 'closed') {
+        connectingCount += 1;
+      } else if (now - slot.lastSeenAt >= RELAY_PEER_TTL_MS && !slot.pc) {
+        this.peers.delete(id);
+      }
+    }
+
+    this.callbacks.onEncryptionChange(anyE2E);
+
+    const totalConnected = p2pCount + relayCount;
+    if (p2pCount > 0) {
+      this.callbacks.onStatusChange('connected', 'p2p', totalConnected);
+      return;
+    }
+    if (relayCount > 0) {
+      this.callbacks.onStatusChange('connected', 'relay', totalConnected);
+      return;
+    }
+    if (connectingCount > 0) {
+      this.callbacks.onStatusChange('connecting', 'none', 0);
+      return;
+    }
+    this.callbacks.onStatusChange('waiting', 'none', 0);
+  }
+
   private async sendDirectNotesMessage(
-    channel: RTCDataChannel,
+    slot: PeerSlot,
     message: NotesAppMessage
   ): Promise<void> {
-    if (channel.readyState !== 'open') return;
+    if (!slot.notesChannel || slot.notesChannel.readyState !== 'open') return;
 
-    if (this.e2eActive && this.e2eKey) {
-      const encrypted = await encryptString(this.e2eKey, JSON.stringify(message));
+    if (slot.e2eActive && slot.e2eKey) {
+      const encrypted = await encryptString(slot.e2eKey, JSON.stringify(message));
       const wire: NotesWireMessage = {
         type: 'enc',
         iv: encrypted.iv,
         data: encrypted.data,
       };
-      channel.send(JSON.stringify(wire));
+      slot.notesChannel.send(JSON.stringify(wire));
       return;
     }
 
-    channel.send(JSON.stringify(message));
+    slot.notesChannel.send(JSON.stringify(message));
   }
 
   private async sendNoteOverRelay(message: NotesAppMessage): Promise<void> {
@@ -335,54 +474,21 @@ export class PeerManager {
     });
   }
 
-  private isP2PReady(): boolean {
-    return (
-      this.filesChannel?.readyState === 'open' &&
-      this.notesChannel?.readyState === 'open'
-    );
-  }
-
-  private emitStatus(): void {
-    if (this.isP2PReady()) {
-      this.callbacks.onStatusChange('connected', 'p2p');
-      return;
-    }
-    if (this.relayPeerDetected) {
-      this.callbacks.onStatusChange('connected', 'relay');
-      return;
-    }
-    if (this.pc && this.remotePeerId) {
-      this.callbacks.onStatusChange('connecting', 'none');
-      return;
-    }
-    this.callbacks.onStatusChange('waiting', 'none');
-  }
-
   private handleVisibilityOrOnline = (): void => {
     if (this.destroyed || document.visibilityState === 'hidden') return;
-
     if (this.signalingMode !== 'ws' && this.mqttRelay) {
       this.mqttRelay.ensureConnected();
     }
-
-    if (!this.isP2PReady()) {
-      this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
-    }
+    this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
   };
 
   private startDiscoveryBeacon(): void {
     if (this.discoveryTimer !== null) return;
     this.discoveryTimer = window.setInterval(() => {
       if (this.destroyed) return;
-      if (this.isP2PReady()) return;
-
-      if (
-        !this.pc ||
-        this.pc.connectionState === 'failed' ||
-        this.pc.connectionState === 'closed'
-      ) {
-        this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
-      }
+      this.emitStatus();
+      // Keep periodic presence heartbeat so late-joining 3rd/4th devices discover the room
+      this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
     }, DISCOVERY_INTERVAL_MS);
   }
 
@@ -484,7 +590,7 @@ export class PeerManager {
             if (msg.targetId && msg.targetId !== this.peerId) return;
             void this.handleSignalingMessage(msg);
           } catch {
-            // Ignore malformed relay payloads
+            // Ignore malformed payloads
           }
         },
         onDisconnect: () => {
@@ -526,7 +632,7 @@ export class PeerManager {
     if (msg.msgId) {
       if (this.seenMsgIds.has(msg.msgId)) return;
       this.seenMsgIds.add(msg.msgId);
-      if (this.seenMsgIds.size > 300) {
+      if (this.seenMsgIds.size > 500) {
         const first = this.seenMsgIds.values().next().value;
         if (first) this.seenMsgIds.delete(first);
       }
@@ -535,8 +641,12 @@ export class PeerManager {
     switch (msg.type) {
       case 'note-relay': {
         if (!msg.relayNote) return;
-        this.relayPeerDetected = true;
-        this.emitStatus();
+        if (msg.peerId && msg.peerId !== this.peerId) {
+          const slot = this.getOrCreatePeerSlot(msg.peerId);
+          slot.seenViaRelay = true;
+          slot.lastSeenAt = Date.now();
+          this.emitStatus();
+        }
         try {
           if (msg.relayNote.enc && msg.relayNote.iv && msg.relayNote.data) {
             const roomKey = await this.roomKeyPromise;
@@ -547,9 +657,9 @@ export class PeerManager {
               msg.relayNote.data
             );
             const appMessage = JSON.parse(plaintext) as NotesAppMessage;
-            this.dispatchAppMessage(appMessage);
+            this.dispatchAppMessage(null, appMessage);
           } else if (msg.relayNote.raw) {
-            this.dispatchAppMessage(msg.relayNote.raw);
+            this.dispatchAppMessage(null, msg.relayNote.raw);
           }
         } catch {
           // Ignore undecryptable relay note
@@ -557,23 +667,115 @@ export class PeerManager {
         break;
       }
 
-      case 'joined': {
-        const otherPeer = msg.peers?.find((id) => id !== this.peerId);
-        if (otherPeer) {
-          this.relayPeerDetected = true;
-          await this.pairWithPeer(otherPeer);
+      case 'file-relay-meta': {
+        if (!msg.relayFileMeta || !msg.peerId || msg.peerId === this.peerId) return;
+        const meta = msg.relayFileMeta;
+        if (this.incomingRelayFiles.has(meta.id)) return;
+        const slot = this.getOrCreatePeerSlot(msg.peerId);
+        slot.seenViaRelay = true;
+        slot.lastSeenAt = Date.now();
+        this.emitStatus();
+
+        this.incomingRelayFiles.set(meta.id, {
+          meta,
+          chunks: new Map(),
+          totalChunks: Math.max(1, meta.totalChunks),
+          receivedBytes: 0,
+          startedAt: performance.now(),
+        });
+        this.callbacks.onIncomingFileStart(meta, true);
+
+        if (meta.size === 0) {
+          this.incomingRelayFiles.delete(meta.id);
+          const blob = new Blob([], { type: meta.mimeType || 'application/octet-stream' });
+          const url = URL.createObjectURL(blob);
+          this.callbacks.onIncomingFileComplete(meta, url, 0, blob, true, false, true);
         }
+        break;
+      }
+
+      case 'file-relay-chunk': {
+        if (!msg.relayFileChunk || !msg.peerId || msg.peerId === this.peerId) return;
+        const chunkEnv = msg.relayFileChunk;
+        const state = this.incomingRelayFiles.get(chunkEnv.id);
+        if (!state || state.chunks.has(chunkEnv.seq)) return;
+
+        try {
+          const roomKey = await this.roomKeyPromise;
+          const bytes = await decryptBase64ToBytes(
+            roomKey,
+            chunkEnv.enc,
+            chunkEnv.data,
+            chunkEnv.iv
+          );
+          state.chunks.set(chunkEnv.seq, bytes);
+          state.receivedBytes += bytes.byteLength;
+
+          const elapsed = Math.max((performance.now() - state.startedAt) / 1000, 0.001);
+          const speedMbps = state.receivedBytes / (1024 * 1024) / elapsed;
+          const percent = Math.min(100, (state.receivedBytes / Math.max(state.meta.size, 1)) * 100);
+
+          this.callbacks.onIncomingFileProgress({
+            id: state.meta.id,
+            percent,
+            speedMbps,
+            bytesTransferred: Math.min(state.receivedBytes, state.meta.size),
+          });
+
+          if (state.chunks.size >= state.totalChunks) {
+            const ordered: Uint8Array<ArrayBuffer>[] = [];
+            for (let i = 0; i < state.totalChunks; i++) {
+              const part = state.chunks.get(i);
+              if (part) ordered.push(part);
+            }
+            this.incomingRelayFiles.delete(state.meta.id);
+            const blob = new Blob(ordered, {
+              type: state.meta.mimeType || 'application/octet-stream',
+            });
+            const url = URL.createObjectURL(blob);
+            const hash = state.meta.sha256 ? await computeBlobSha256(blob) : undefined;
+            const verified = Boolean(state.meta.sha256 && hash && hash === state.meta.sha256);
+            this.callbacks.onIncomingFileComplete(
+              state.meta,
+              url,
+              speedMbps,
+              blob,
+              verified,
+              false,
+              true
+            );
+          }
+        } catch (err) {
+          this.incomingRelayFiles.delete(state.meta.id);
+          this.callbacks.onIncomingFileError(
+            state.meta.id,
+            err instanceof Error ? err.message : 'Relay file decode error'
+          );
+        }
+        break;
+      }
+
+      case 'joined': {
+        for (const otherPeer of msg.peers ?? []) {
+          if (otherPeer !== this.peerId) {
+            const slot = this.getOrCreatePeerSlot(otherPeer);
+            slot.seenViaRelay = true;
+            await this.pairWithPeer(otherPeer);
+          }
+        }
+        this.emitStatus();
         break;
       }
 
       case 'join': {
         if (!msg.peerId || msg.peerId === this.peerId) return;
-        const alreadyConnectedToSamePeer =
-          this.remotePeerId === msg.peerId && this.isP2PReady();
-        if (alreadyConnectedToSamePeer) return;
-
-        this.relayPeerDetected = true;
+        const slot = this.getOrCreatePeerSlot(msg.peerId);
+        slot.seenViaRelay = true;
+        slot.lastSeenAt = Date.now();
         this.emitStatus();
+
+        if (this.isSlotP2PReady(slot)) return;
+
         this.sendSignal({
           type: 'peer-joined',
           roomId: this.roomId,
@@ -586,41 +788,40 @@ export class PeerManager {
 
       case 'peer-joined': {
         if (!msg.peerId || msg.peerId === this.peerId) return;
-        this.relayPeerDetected = true;
+        const slot = this.getOrCreatePeerSlot(msg.peerId);
+        slot.seenViaRelay = true;
+        slot.lastSeenAt = Date.now();
         this.emitStatus();
         await this.pairWithPeer(msg.peerId);
         break;
       }
 
       case 'offer': {
-        if (!msg.peerId || !msg.sdp) return;
-        if (this.remotePeerId && this.remotePeerId !== msg.peerId && this.isP2PReady()) {
-          return;
-        }
+        if (!msg.peerId || !msg.sdp || msg.peerId === this.peerId) return;
+        const slot = this.getOrCreatePeerSlot(msg.peerId);
+        slot.seenViaRelay = true;
+        slot.lastSeenAt = Date.now();
 
         if (
-          this.pc &&
-          (this.pc.signalingState !== 'stable' ||
-            this.pc.connectionState === 'failed' ||
-            this.pc.connectionState === 'closed')
+          slot.pc &&
+          (slot.pc.signalingState !== 'stable' ||
+            slot.pc.connectionState === 'failed' ||
+            slot.pc.connectionState === 'closed')
         ) {
-          this.cleanupPeerConnection();
+          this.cleanupPeerSlot(slot, false);
         }
 
-        this.remotePeerId = msg.peerId;
-        this.relayPeerDetected = true;
-        this.isInitiator = false;
-
-        if (!this.pc) {
-          this.createPeerConnection(false);
+        slot.isInitiator = false;
+        if (!slot.pc) {
+          this.createPeerConnectionForSlot(slot, false);
         }
 
-        const pc = this.pc;
+        const pc = slot.pc;
         if (!pc) return;
 
         this.emitStatus();
         await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-        await this.flushIceCandidates();
+        await this.flushIceCandidates(slot);
 
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
@@ -629,7 +830,7 @@ export class PeerManager {
           await waitForIceGathering(pc, ICE_GATHER_WAIT_MS);
         }
 
-        if (this.destroyed || this.pc !== pc) return;
+        if (this.destroyed || slot.pc !== pc) return;
         const finalAnswer = pc.localDescription ?? answer;
         this.sendSignal({
           type: 'answer',
@@ -642,32 +843,37 @@ export class PeerManager {
       }
 
       case 'answer': {
-        if (!msg.sdp || !this.pc) return;
-        if (this.pc.signalingState !== 'have-local-offer') return;
-        await this.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-        await this.flushIceCandidates();
+        if (!msg.peerId || !msg.sdp) return;
+        const slot = this.peers.get(msg.peerId);
+        if (!slot?.pc || slot.pc.signalingState !== 'have-local-offer') return;
+        await slot.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        await this.flushIceCandidates(slot);
         break;
       }
 
       case 'ice-candidate': {
-        if (!msg.candidate) return;
-        if (this.pc && this.pc.remoteDescription) {
+        if (!msg.peerId || !msg.candidate) return;
+        const slot = this.peers.get(msg.peerId);
+        if (!slot) return;
+        if (slot.pc && slot.pc.remoteDescription) {
           try {
-            await this.pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+            await slot.pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
           } catch {
             // Ignore stale candidates
           }
         } else {
-          this.pendingIceCandidates.push(msg.candidate);
+          slot.pendingIceCandidates.push(msg.candidate);
         }
         break;
       }
 
       case 'peer-left':
       case 'leave': {
-        if (msg.peerId && msg.peerId === this.remotePeerId) {
-          this.relayPeerDetected = false;
-          this.cleanupPeerConnection();
+        if (!msg.peerId) return;
+        const slot = this.peers.get(msg.peerId);
+        if (slot) {
+          this.cleanupPeerSlot(slot, true);
+          this.peers.delete(msg.peerId);
           this.emitStatus();
         }
         break;
@@ -676,26 +882,24 @@ export class PeerManager {
   }
 
   private async pairWithPeer(otherPeerId: string): Promise<void> {
+    const slot = this.getOrCreatePeerSlot(otherPeerId);
     if (
-      this.remotePeerId === otherPeerId &&
-      this.pc &&
-      this.pc.connectionState !== 'failed' &&
-      this.pc.connectionState !== 'closed'
+      slot.pc &&
+      slot.pc.connectionState !== 'failed' &&
+      slot.pc.connectionState !== 'closed'
     ) {
       return;
     }
 
-    this.cleanupPeerConnection();
-    this.remotePeerId = otherPeerId;
-
+    this.cleanupPeerSlot(slot, false);
     const shouldInitiate = this.peerId > otherPeerId;
-    this.isInitiator = shouldInitiate;
+    slot.isInitiator = shouldInitiate;
 
-    this.createPeerConnection(shouldInitiate);
+    this.createPeerConnectionForSlot(slot, shouldInitiate);
     this.emitStatus();
 
-    if (shouldInitiate && this.pc) {
-      const pc = this.pc;
+    if (shouldInitiate && slot.pc) {
+      const pc = slot.pc;
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
@@ -703,7 +907,7 @@ export class PeerManager {
         await waitForIceGathering(pc, ICE_GATHER_WAIT_MS);
       }
 
-      if (this.destroyed || this.pc !== pc) return;
+      if (this.destroyed || slot.pc !== pc) return;
       const finalOffer = pc.localDescription ?? offer;
 
       this.sendSignal({
@@ -716,38 +920,38 @@ export class PeerManager {
     }
   }
 
-  private createPeerConnection(isInitiator: boolean): void {
+  private createPeerConnectionForSlot(slot: PeerSlot, isInitiator: boolean): void {
     const pc = new RTCPeerConnection({
       iceServers: buildIceServers(),
     });
 
-    this.pc = pc;
-    this.pendingIceCandidates = [];
-    this.e2eKey = null;
-    this.e2eActive = false;
-    this.remoteSupportsCrypto = false;
-    this.handshakeSent = false;
-    this.callbacks.onEncryptionChange(false);
+    slot.pc = pc;
+    slot.pendingIceCandidates = [];
+    slot.e2eKey = null;
+    slot.e2eActive = false;
+    slot.remoteSupportsCrypto = false;
+    slot.handshakeSent = false;
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && this.remotePeerId) {
+      if (event.candidate) {
         this.sendSignal({
           type: 'ice-candidate',
           roomId: this.roomId,
           peerId: this.peerId,
-          targetId: this.remotePeerId,
+          targetId: slot.peerId,
           candidate: event.candidate.toJSON(),
         });
       }
     };
 
     pc.onconnectionstatechange = () => {
-      if (this.destroyed || this.pc !== pc) return;
+      if (this.destroyed || slot.pc !== pc) return;
       const state = pc.connectionState;
       if (state === 'connected') {
-        this.updateChannelReadiness();
+        this.emitStatus();
       } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-        this.cleanupPeerConnection();
+        slot.fileReceiver.pauseActiveForResume();
+        this.cleanupPeerSlot(slot, false);
         this.emitStatus();
       }
     };
@@ -755,90 +959,96 @@ export class PeerManager {
     if (isInitiator) {
       const files = pc.createDataChannel('files', { ordered: true });
       const notes = pc.createDataChannel('notes', { ordered: true });
-      this.bindFilesChannel(files);
-      this.bindNotesChannel(notes);
+      this.bindFilesChannel(slot, files);
+      this.bindNotesChannel(slot, notes);
     } else {
       pc.ondatachannel = (event) => {
         if (event.channel.label === 'files') {
-          this.bindFilesChannel(event.channel);
+          this.bindFilesChannel(slot, event.channel);
         } else if (event.channel.label === 'notes') {
-          this.bindNotesChannel(event.channel);
+          this.bindNotesChannel(slot, event.channel);
         }
       };
     }
   }
 
-  private bindFilesChannel(channel: RTCDataChannel): void {
-    this.filesChannel = channel;
+  private bindFilesChannel(slot: PeerSlot, channel: RTCDataChannel): void {
+    slot.filesChannel = channel;
     channel.binaryType = 'arraybuffer';
     channel.bufferedAmountLowThreshold = BUFFERED_LOW_THRESHOLD;
 
     channel.onopen = () => {
-      this.updateChannelReadiness();
+      this.emitStatus();
+      // Request byte-offset resume for any interrupted incoming transfers
+      const resumables = slot.fileReceiver.getResumableTransfers();
+      for (const req of resumables) {
+        void this.sendDirectNotesMessage(slot, {
+          type: 'file-resume-req',
+          id: req.id,
+          offset: req.offset,
+        });
+      }
       void this.drainOutgoingQueue();
     };
 
     channel.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer || event.data instanceof Blob) {
-        this.fileReceiver.enqueueChunk(event.data);
+        slot.fileReceiver.enqueueChunk(event.data);
       }
     };
 
     channel.onclose = () => {
-      if (this.filesChannel === channel) {
-        this.filesChannel = null;
+      if (slot.filesChannel === channel) {
+        slot.fileReceiver.pauseActiveForResume();
+        slot.filesChannel = null;
         this.emitStatus();
       }
     };
   }
 
-  private bindNotesChannel(channel: RTCDataChannel): void {
-    this.notesChannel = channel;
+  private bindNotesChannel(slot: PeerSlot, channel: RTCDataChannel): void {
+    slot.notesChannel = channel;
 
     channel.onopen = () => {
-      this.updateChannelReadiness();
-      this.startCryptoHandshake();
-      void this.flushPendingNotes();
+      this.emitStatus();
+      this.startCryptoHandshake(slot);
+      void this.flushPendingNotes(slot);
     };
 
     channel.onmessage = (event) => {
       if (typeof event.data !== 'string') return;
-      void this.handleNotesWireMessage(event.data);
+      void this.handleNotesWireMessage(slot, event.data);
     };
 
     channel.onclose = () => {
-      if (this.notesChannel === channel) {
-        this.notesChannel = null;
+      if (slot.notesChannel === channel) {
+        slot.notesChannel = null;
         this.emitStatus();
       }
     };
   }
 
-  private async flushPendingNotes(): Promise<void> {
-    if (!this.notesChannel || this.notesChannel.readyState !== 'open') return;
+  private async flushPendingNotes(slot: PeerSlot): Promise<void> {
+    if (!slot.notesChannel || slot.notesChannel.readyState !== 'open') return;
     const queued = this.pendingNotesQueue.splice(0);
     for (const msg of queued) {
-      await this.sendDirectNotesMessage(this.notesChannel, msg);
+      await this.sendDirectNotesMessage(slot, msg);
     }
   }
 
-  private updateChannelReadiness(): void {
-    this.emitStatus();
-  }
-
-  private startCryptoHandshake(): void {
-    if (this.handshakeSent || !this.notesChannel || this.notesChannel.readyState !== 'open') {
+  private startCryptoHandshake(slot: PeerSlot): void {
+    if (slot.handshakeSent || !slot.notesChannel || slot.notesChannel.readyState !== 'open') {
       return;
     }
-    this.handshakeSent = true;
+    slot.handshakeSent = true;
     const hello: NotesWireMessage = {
       type: 'hello',
       supportsCrypto: isCryptoSupported(),
     };
-    this.notesChannel.send(JSON.stringify(hello));
+    slot.notesChannel.send(JSON.stringify(hello));
   }
 
-  private async handleNotesWireMessage(raw: string): Promise<void> {
+  private async handleNotesWireMessage(slot: PeerSlot, raw: string): Promise<void> {
     let msg: NotesWireMessage;
     try {
       msg = JSON.parse(raw) as NotesWireMessage;
@@ -847,19 +1057,19 @@ export class PeerManager {
     }
 
     if (msg.type === 'hello') {
-      this.remoteSupportsCrypto = msg.supportsCrypto;
+      slot.remoteSupportsCrypto = msg.supportsCrypto;
       if (
-        this.isInitiator &&
-        this.remoteSupportsCrypto &&
+        slot.isInitiator &&
+        slot.remoteSupportsCrypto &&
         isCryptoSupported() &&
-        !this.e2eKey &&
-        this.notesChannel?.readyState === 'open'
+        !slot.e2eKey &&
+        slot.notesChannel?.readyState === 'open'
       ) {
         const key = await generateEphemeralKey();
-        this.e2eKey = key;
+        slot.e2eKey = key;
         const exported = await exportKeyBase64(key);
         const keyMsg: NotesWireMessage = { type: 'e2e-key', key: exported };
-        this.notesChannel.send(JSON.stringify(keyMsg));
+        slot.notesChannel.send(JSON.stringify(keyMsg));
       }
       return;
     }
@@ -867,133 +1077,256 @@ export class PeerManager {
     if (msg.type === 'e2e-key') {
       if (!isCryptoSupported()) return;
       try {
-        this.e2eKey = await importKeyBase64(msg.key);
-        this.e2eActive = true;
-        this.callbacks.onEncryptionChange(true);
-        if (this.notesChannel?.readyState === 'open') {
+        slot.e2eKey = await importKeyBase64(msg.key);
+        slot.e2eActive = true;
+        this.emitStatus();
+        if (slot.notesChannel?.readyState === 'open') {
           const ack: NotesWireMessage = { type: 'e2e-ready' };
-          this.notesChannel.send(JSON.stringify(ack));
+          slot.notesChannel.send(JSON.stringify(ack));
         }
       } catch {
-        this.e2eKey = null;
-        this.e2eActive = false;
+        slot.e2eKey = null;
+        slot.e2eActive = false;
       }
       return;
     }
 
     if (msg.type === 'e2e-ready') {
-      if (this.e2eKey) {
-        this.e2eActive = true;
-        this.callbacks.onEncryptionChange(true);
+      if (slot.e2eKey) {
+        slot.e2eActive = true;
+        this.emitStatus();
       }
       return;
     }
 
     if (msg.type === 'enc') {
-      if (!this.e2eKey) return;
+      if (!slot.e2eKey) return;
       try {
-        const plaintext = await decryptString(this.e2eKey, msg.iv, msg.data);
+        const plaintext = await decryptString(slot.e2eKey, msg.iv, msg.data);
         const appMessage = JSON.parse(plaintext) as NotesAppMessage;
-        this.dispatchAppMessage(appMessage);
+        this.dispatchAppMessage(slot, appMessage);
       } catch {
         // Ignore undecryptable payload
       }
       return;
     }
 
-    this.dispatchAppMessage(msg);
+    this.dispatchAppMessage(slot, msg);
   }
 
-  private dispatchAppMessage(message: NotesAppMessage): void {
+  private dispatchAppMessage(slot: PeerSlot | null, message: NotesAppMessage): void {
     if (message.type === 'file-meta') {
-      this.fileReceiver.enqueueMeta(message.meta);
+      slot?.fileReceiver.enqueueMeta(message.meta);
       return;
     }
     if (message.type === 'file-complete') {
       return;
     }
+    if (message.type === 'file-resume-req' && slot) {
+      const file = this.sentFilesById.get(message.id);
+      if (file) {
+        this.outgoingQueue.unshift({
+          id: message.id,
+          file,
+          startOffset: message.offset,
+          targetPeerId: slot.peerId,
+        });
+        void this.drainOutgoingQueue();
+      }
+      return;
+    }
     this.callbacks.onNotesMessage(message);
+  }
+
+  private async sendFileViaEncryptedRelay(id: string, file: File): Promise<void> {
+    const roomKey = await this.roomKeyPromise;
+    const totalChunks = Math.max(1, Math.ceil(file.size / RELAY_CHUNK_BYTES));
+    const sha256 = await computeBlobSha256(file);
+
+    const meta: FileMetaPayload = {
+      id,
+      name: file.name,
+      size: file.size,
+      mimeType: file.type || 'application/octet-stream',
+      totalChunks,
+      device: this.deviceType,
+      sha256,
+    };
+
+    this.sendSignal({
+      type: 'file-relay-meta',
+      roomId: this.roomId,
+      peerId: this.peerId,
+      relayFileMeta: meta,
+    });
+
+    const startedAt = performance.now();
+    let offset = 0;
+    let seq = 0;
+
+    while (offset < file.size) {
+      if (this.destroyed) throw new Error('Disconnected');
+      const end = Math.min(offset + RELAY_CHUNK_BYTES, file.size);
+      const slice = await file.slice(offset, end).arrayBuffer();
+      const packed = await encryptBytesToBase64(roomKey, slice);
+
+      this.sendSignal({
+        type: 'file-relay-chunk',
+        roomId: this.roomId,
+        peerId: this.peerId,
+        relayFileChunk: {
+          id,
+          seq,
+          total: totalChunks,
+          enc: packed.enc,
+          iv: packed.iv,
+          data: packed.data,
+        },
+      });
+
+      offset = end;
+      seq += 1;
+
+      const elapsed = Math.max((performance.now() - startedAt) / 1000, 0.001);
+      this.callbacks.onOutgoingFileProgress({
+        id,
+        percent: file.size > 0 ? Math.min(100, (offset / file.size) * 100) : 100,
+        speedMbps: offset / (1024 * 1024) / elapsed,
+        bytesTransferred: offset,
+      });
+
+      // Gentle pacing for MQTT WSS relay frames
+      await new Promise((r) => window.setTimeout(r, 25));
+    }
+
+    if (file.size === 0) {
+      this.callbacks.onOutgoingFileProgress({
+        id,
+        percent: 100,
+        speedMbps: 0,
+        bytesTransferred: 0,
+      });
+    }
   }
 
   private async drainOutgoingQueue(): Promise<void> {
     if (this.isSendingFiles) return;
-    if (!this.filesChannel || this.filesChannel.readyState !== 'open') return;
+
+    const openP2PSlots = Array.from(this.peers.values()).filter(
+      (s) => s.filesChannel?.readyState === 'open'
+    );
+    const hasRelayOnlyPeers = Array.from(this.peers.values()).some(
+      (s) => s.seenViaRelay && s.filesChannel?.readyState !== 'open'
+    );
+
+    if (openP2PSlots.length === 0 && !hasRelayOnlyPeers) return;
 
     this.isSendingFiles = true;
     try {
       while (this.outgoingQueue.length > 0) {
-        if (!this.filesChannel || this.filesChannel.readyState !== 'open') {
-          break;
-        }
-        const item = this.outgoingQueue.shift();
+        const item = this.outgoingQueue[0];
         if (!item) break;
 
-        try {
-          await sendFileOverChannel({
-            id: item.id,
-            file: item.file,
-            device: this.deviceType,
-            filesChannel: this.filesChannel,
-            sendControl: (message) => this.sendNotesAppMessage(message),
-            getKey: () => (this.e2eActive ? this.e2eKey : null),
-            onProgress: (progress) => this.callbacks.onOutgoingFileProgress(progress),
-          });
-          this.callbacks.onOutgoingFileComplete(item.id);
-        } catch (err) {
-          const errorMessage = err instanceof Error ? err.message : 'Transfer failed';
-          this.callbacks.onOutgoingFileError(item.id, errorMessage);
+        const targetSlots = item.targetPeerId
+          ? openP2PSlots.filter((s) => s.peerId === item.targetPeerId)
+          : Array.from(this.peers.values()).filter(
+              (s) => s.filesChannel?.readyState === 'open'
+            );
+
+        if (targetSlots.length > 0) {
+          this.outgoingQueue.shift();
+          try {
+            // Broadcast simultaneously to all direct P2P peers in the room
+            await Promise.all(
+              targetSlots.map((slot) =>
+                sendFileOverChannel({
+                  id: item.id,
+                  file: item.file,
+                  device: this.deviceType,
+                  startOffset: item.startOffset ?? 0,
+                  filesChannel: slot.filesChannel!,
+                  sendControl: (message) => this.sendDirectNotesMessage(slot, message),
+                  getKey: () => (slot.e2eActive ? slot.e2eKey : null),
+                  onProgress: (progress) => this.callbacks.onOutgoingFileProgress(progress),
+                })
+              )
+            );
+            this.callbacks.onOutgoingFileComplete(item.id, false);
+          } catch (err) {
+            const errorMessage = err instanceof Error ? err.message : 'Transfer failed';
+            this.callbacks.onOutgoingFileError(item.id, errorMessage);
+          }
+          continue;
         }
+
+        // Strict carrier NAT fallback: encrypted MQTT-WSS relay for files <= 2 MB
+        if (hasRelayOnlyPeers && item.file.size <= RELAY_FILE_MAX_BYTES) {
+          this.outgoingQueue.shift();
+          try {
+            await this.sendFileViaEncryptedRelay(item.id, item.file);
+            this.callbacks.onOutgoingFileComplete(item.id, true);
+          } catch (err) {
+            this.callbacks.onOutgoingFileError(
+              item.id,
+              err instanceof Error ? err.message : 'Relay transfer failed'
+            );
+          }
+          continue;
+        }
+
+        // Large file (> 2 MB) waiting for direct P2P channel to open
+        break;
       }
     } finally {
       this.isSendingFiles = false;
     }
   }
 
-  private async flushIceCandidates(): Promise<void> {
-    if (!this.pc || !this.pc.remoteDescription) return;
-    const queued = this.pendingIceCandidates.splice(0);
+  private async flushIceCandidates(slot: PeerSlot): Promise<void> {
+    if (!slot.pc || !slot.pc.remoteDescription) return;
+    const queued = slot.pendingIceCandidates.splice(0);
     for (const candidate of queued) {
       try {
-        await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+        await slot.pc.addIceCandidate(new RTCIceCandidate(candidate));
       } catch {
         // Ignore stale candidates
       }
     }
   }
 
-  private cleanupPeerConnection(): void {
-    this.pendingIceCandidates = [];
-    this.remotePeerId = null;
-    this.e2eKey = null;
-    this.e2eActive = false;
-    this.remoteSupportsCrypto = false;
-    this.handshakeSent = false;
-    this.callbacks.onEncryptionChange(false);
+  private cleanupPeerSlot(slot: PeerSlot, resetReceiver: boolean): void {
+    slot.pendingIceCandidates = [];
+    slot.e2eKey = null;
+    slot.e2eActive = false;
+    slot.remoteSupportsCrypto = false;
+    slot.handshakeSent = false;
 
-    if (this.filesChannel) {
-      this.filesChannel.onopen = null;
-      this.filesChannel.onmessage = null;
-      this.filesChannel.onclose = null;
-      this.filesChannel.close();
-      this.filesChannel = null;
+    if (slot.filesChannel) {
+      slot.filesChannel.onopen = null;
+      slot.filesChannel.onmessage = null;
+      slot.filesChannel.onclose = null;
+      slot.filesChannel.close();
+      slot.filesChannel = null;
     }
 
-    if (this.notesChannel) {
-      this.notesChannel.onopen = null;
-      this.notesChannel.onmessage = null;
-      this.notesChannel.onclose = null;
-      this.notesChannel.close();
-      this.notesChannel = null;
+    if (slot.notesChannel) {
+      slot.notesChannel.onopen = null;
+      slot.notesChannel.onmessage = null;
+      slot.notesChannel.onclose = null;
+      slot.notesChannel.close();
+      slot.notesChannel = null;
     }
 
-    if (this.pc) {
-      this.pc.onicecandidate = null;
-      this.pc.onconnectionstatechange = null;
-      this.pc.ondatachannel = null;
-      this.pc.close();
-      this.pc = null;
+    if (slot.pc) {
+      slot.pc.onicecandidate = null;
+      slot.pc.onconnectionstatechange = null;
+      slot.pc.ondatachannel = null;
+      slot.pc.close();
+      slot.pc = null;
     }
 
-    this.fileReceiver.reset();
+    if (resetReceiver) {
+      slot.fileReceiver.reset();
+    }
   }
 }

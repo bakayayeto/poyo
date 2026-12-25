@@ -22,6 +22,11 @@ import {
 import { useAppUpdate } from '../hooks/useAppUpdate';
 import { usePwaInstall } from '../hooks/usePwaInstall';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
+import {
+  isFileSystemSaveSupported,
+  promptDiskWritable,
+  saveBlobToDiskWithPicker,
+} from '../p2p/fileTransfer';
 import { PeerManager } from '../p2p/peerManager';
 import type {
   ConnectionTransport,
@@ -150,10 +155,15 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
   const { isStandalone } = usePwaInstall();
 
   const [peerStatus, setPeerStatus] = useState<PeerStatus>('waiting');
+  const [peerCount, setPeerCount] = useState<number>(0);
   const [transport, setTransport] = useState<ConnectionTransport>('none');
   const [signalingMode, setSignalingMode] = useState<SignalingMode>('ws');
   const [e2eEncrypted, setE2eEncrypted] = useState<boolean>(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>('beam');
+  const [diskStreamMode, setDiskStreamMode] = useState<boolean>(false);
+  const diskStreamRef = useRef<boolean>(false);
+  diskStreamRef.current = diskStreamMode;
+  const supportsDiskStream = useMemo(() => isFileSystemSaveSupported(), []);
 
   const [installOpen, setInstallOpen] = useState<boolean>(false);
   const [driveOpen, setDriveOpen] = useState<boolean>(false);
@@ -398,6 +408,18 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             t.id === id ? { ...t, driveFileId, driveSyncState: 'saved' } : t
           )
         );
+        // Broadcast cloud handoff so peers behind strict cellular NAT can load directly from Drive
+        void peerRef.current?.sendNotesAppMessage({
+          type: 'drive-file-shared',
+          file: {
+            id,
+            driveFileId,
+            name,
+            size: blob.size,
+            mimeType,
+            device: localDevice,
+          },
+        });
       } catch {
         setTransfers((prev) =>
           prev.map((t) =>
@@ -488,6 +510,42 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           saveRoomTitle(roomCode, clean);
           break;
         }
+        case 'drive-file-shared': {
+          const rf = msg.file;
+          setTransfers((prev) => {
+            if (
+              prev.some(
+                (t) =>
+                  t.id === rf.id ||
+                  t.driveFileId === rf.driveFileId ||
+                  (t.name === rf.name && t.size === rf.size)
+              )
+            ) {
+              return prev;
+            }
+            poyoSound.playEvent('file');
+            transferCounterRef.current += 1;
+            return [
+              ...prev,
+              {
+                id: `drive-${rf.driveFileId}`,
+                index: transferCounterRef.current,
+                name: rf.name,
+                size: rf.size,
+                mimeType: rf.mimeType,
+                direction: 'in',
+                status: 'complete',
+                percent: 100,
+                bytesTransferred: rf.size,
+                speedMbps: 0,
+                device: rf.device,
+                driveFileId: rf.driveFileId,
+                driveSyncState: 'remote',
+              },
+            ];
+          });
+          break;
+        }
         case 'notes-sync': {
           if (msg.roomTitle && !roomTitleRef.current) {
             setRoomTitle(msg.roomTitle);
@@ -522,7 +580,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
   useEffect(() => {
     const manager = new PeerManager(roomCode, {
-      onStatusChange: (status, nextTransport) => {
+      onStatusChange: (status, nextTransport, count) => {
         if (prevStatusRef.current !== 'connected' && status === 'connected') {
           poyoSound.playEvent('peer');
           setWsPulse((n) => n + 1);
@@ -530,11 +588,16 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
         prevStatusRef.current = status;
         setPeerStatus(status);
         setTransport(nextTransport);
+        setPeerCount(count);
       },
       onSignalingModeChange: (mode) => setSignalingMode(mode),
       onEncryptionChange: (enabled) => setE2eEncrypted(enabled),
       onNotesMessage: handleNotesAppMessage,
-      onIncomingFileStart: (meta) => {
+      requestDiskWriter: async (meta) => {
+        if (!diskStreamRef.current) return null;
+        return promptDiskWritable(meta.name);
+      },
+      onIncomingFileStart: (meta, viaRelay) => {
         transferCounterRef.current += 1;
         const idx = transferCounterRef.current;
         setTransfers((prev) => [
@@ -552,6 +615,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             speedMbps: 0,
             device: meta.device,
             sha256: meta.sha256,
+            viaRelay,
           },
         ]);
       },
@@ -570,22 +634,34 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           )
         );
       },
-      onIncomingFileComplete: (meta, downloadUrl, speedMbps, blob, verifiedLossless) => {
-        objectUrlsRef.current.push(downloadUrl);
-        fileBlobsRef.current.set(meta.id, blob);
+      onIncomingFileComplete: (
+        meta,
+        downloadUrl,
+        speedMbps,
+        blob,
+        verifiedLossless,
+        streamedToDisk,
+        viaRelay
+      ) => {
+        if (downloadUrl) {
+          objectUrlsRef.current.push(downloadUrl);
+        }
+        if (blob) {
+          fileBlobsRef.current.set(meta.id, blob);
+          void saveFileToArchive({
+            id: meta.id,
+            roomCode,
+            index: transferCounterRef.current,
+            name: meta.name,
+            size: meta.size,
+            mimeType: meta.mimeType,
+            direction: 'in',
+            device: meta.device,
+            blob,
+          });
+        }
         poyoSound.playEvent('file');
         setWsPulse((n) => n + 1);
-        void saveFileToArchive({
-          id: meta.id,
-          roomCode,
-          index: transferCounterRef.current,
-          name: meta.name,
-          size: meta.size,
-          mimeType: meta.mimeType,
-          direction: 'in',
-          device: meta.device,
-          blob,
-        });
         setTransfers((prev) =>
           prev.map((item) =>
             item.id === meta.id
@@ -596,12 +672,14 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                   bytesTransferred: meta.size,
                   speedMbps,
                   verifiedLossless,
+                  streamedToDisk,
+                  viaRelay,
                   downloadUrl,
                 }
               : item
           )
         );
-        if (isDriveConnected() && isDriveAutoSyncEnabled()) {
+        if (blob && isDriveConnected() && isDriveAutoSyncEnabled()) {
           void backupTransferToDrive(meta.id, meta.name, meta.mimeType, blob);
         }
       },
@@ -627,7 +705,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           )
         );
       },
-      onOutgoingFileComplete: (id) => {
+      onOutgoingFileComplete: (id, viaRelay) => {
         setTransfers((prev) =>
           prev.map((item) =>
             item.id === id
@@ -636,6 +714,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                   status: 'complete',
                   percent: 100,
                   bytesTransferred: item.size,
+                  viaRelay,
                 }
               : item
           )
@@ -1111,7 +1190,9 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
               }
             >
               <span className="text-[#d9381e] leading-none">■</span>
-              <span className="text-[#141413]">1 peer</span>
+              <span className="text-[#141413]">
+                {peerCount <= 1 ? '1 peer' : `${peerCount} peers`}
+              </span>
             </button>
           ) : (
             <button
@@ -1251,6 +1332,20 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             </div>
 
             <div className="flex items-center gap-3.5 font-mono text-[11px]">
+              {supportsDiskStream && (
+                <button
+                  type="button"
+                  onClick={() => setDiskStreamMode((v) => !v)}
+                  title="Stream large incoming files straight to disk via File System Access API (zero RAM spikes)"
+                  className={`hidden sm:inline cursor-pointer ${
+                    diskStreamMode
+                      ? 'text-[#141413] underline underline-offset-4'
+                      : 'text-[#6b6b66] hover:text-[#141413]'
+                  }`}
+                >
+                  {diskStreamMode ? 'disk stream: on' : 'disk stream'}
+                </button>
+              )}
               {voice.isSupported &&
                 (voice.isRecording ? (
                   <div className="flex items-center gap-2.5">
@@ -1444,15 +1539,17 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                       {item.status === 'complete' && (
                         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular text-[#6b6b66]">
                           <span>
-                            {item.driveSyncState === 'remote'
-                              ? 'stored in google drive · original quality'
-                              : item.driveSyncState === 'loading'
-                                ? 'loading from google drive…'
-                                : item.driveSyncState === 'saving'
-                                  ? `${item.direction === 'out' ? 'sent' : 'received'} · backing up to drive…`
-                                  : item.driveSyncState === 'saved'
-                                    ? `${item.direction === 'out' ? 'sent' : 'received'} · saved to drive`
-                                    : `${item.direction === 'out' ? 'sent' : 'received'} · ${item.verifiedLossless ? 'verified lossless' : 'original quality'}`}
+                            {item.streamedToDisk
+                              ? 'saved straight to disk · lossless'
+                              : item.driveSyncState === 'remote'
+                                ? 'stored in google drive · original quality'
+                                : item.driveSyncState === 'loading'
+                                  ? 'loading from google drive…'
+                                  : item.driveSyncState === 'saving'
+                                    ? `${item.direction === 'out' ? 'sent' : 'received'} · backing up to drive…`
+                                    : item.driveSyncState === 'saved'
+                                      ? `${item.direction === 'out' ? 'sent' : 'received'} · saved to drive`
+                                      : `${item.direction === 'out' ? 'sent' : 'received'}${item.viaRelay ? ' via relay' : ''} · ${item.verifiedLossless ? 'verified lossless' : 'original quality'}`}
                             {item.speedMbps > 0 && item.driveSyncState !== 'remote'
                               ? ` · ${formatSpeed(item.speedMbps)}`
                               : ''}
@@ -1512,6 +1609,18 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                                 className="sm:hidden text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
                               >
                                 share
+                              </button>
+                            )}
+                            {supportsDiskStream && fileBlobsRef.current.has(item.id) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const blob = fileBlobsRef.current.get(item.id);
+                                  if (blob) void saveBlobToDiskWithPicker(blob, item.name);
+                                }}
+                                className="hidden lg:inline text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                              >
+                                save as
                               </button>
                             )}
                             {item.downloadUrl && (
@@ -1827,6 +1936,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} />
       <DriveModal
         open={driveOpen}
+        activeRoomCode={roomCode}
         onClose={() => setDriveOpen(false)}
         onSyncNow={() => setDriveSyncNonce((n) => n + 1)}
       />

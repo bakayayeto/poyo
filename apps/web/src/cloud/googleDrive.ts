@@ -5,6 +5,7 @@ const GIS_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
 const CLIENT_ID_STORAGE_KEY = 'poyo:drive:clientId';
 const AUTO_SYNC_STORAGE_KEY = 'poyo:drive:autoSync';
 const WAS_CONNECTED_STORAGE_KEY = 'poyo:drive:wasConnected';
+const EMAIL_STORAGE_KEY = 'poyo:drive:email';
 const TOKEN_STORAGE_KEY = 'poyo:drive:token';
 const ROOT_FOLDER_NAME = 'poyo';
 const NOTES_FILENAME = 'notes.json';
@@ -28,6 +29,7 @@ declare global {
           initTokenClient: (config: {
             client_id: string;
             scope: string;
+            hint?: string;
             callback: (response: GoogleTokenResponse) => void;
             error_callback?: (error: { type?: string; message?: string }) => void;
           }) => GoogleTokenClient;
@@ -67,8 +69,45 @@ interface StoredToken {
 let activeToken: StoredToken | null = loadStoredToken();
 let accountCache: DriveAccountInfo | null = null;
 let rootFolderIdCache: string | null = null;
+let refreshTimer: number | null = null;
 const roomFolderCache = new Map<string, string>();
 const authListeners = new Set<() => void>();
+
+function getSavedDriveEmail(): string | undefined {
+  try {
+    return localStorage.getItem(EMAIL_STORAGE_KEY)?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function scheduleSilentRefresh(): void {
+  if (typeof window === 'undefined') return;
+  if (refreshTimer !== null) {
+    window.clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+  if (!activeToken) return;
+
+  refreshTimer = window.setInterval(() => {
+    if (!activeToken) {
+      if (refreshTimer !== null) {
+        window.clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+      return;
+    }
+    const remainingMs = activeToken.expiresAt - Date.now();
+    // Silently renew when under 5 minutes left
+    if (remainingMs < 5 * 60 * 1000 && remainingMs > 0) {
+      void silentRefreshGoogleDrive();
+    }
+  }, 60_000);
+}
+
+if (activeToken) {
+  scheduleSilentRefresh();
+}
 
 function notifyAuthChange(): void {
   authListeners.forEach((fn) => fn());
@@ -247,6 +286,7 @@ export async function connectGoogleDrive(clientIdInput?: string): Promise<DriveA
     const client = oauth2.initTokenClient({
       client_id: clientId,
       scope: DRIVE_SCOPE,
+      hint: getSavedDriveEmail(),
       callback: (resp) => {
         if (resp.error) {
           reject(new Error(resp.error_description || resp.error));
@@ -270,6 +310,7 @@ export async function connectGoogleDrive(clientIdInput?: string): Promise<DriveA
     accessToken: tokenResp.access_token,
     expiresAt: Date.now() + expiresInMs,
   });
+  scheduleSilentRefresh();
   try {
     localStorage.setItem(WAS_CONNECTED_STORAGE_KEY, 'true');
   } catch {
@@ -281,8 +322,60 @@ export async function connectGoogleDrive(clientIdInput?: string): Promise<DriveA
 
   const info = await fetchDriveAccountInfo();
   accountCache = info;
+  try {
+    if (info.email) localStorage.setItem(EMAIL_STORAGE_KEY, info.email);
+  } catch {
+    // Ignore storage errors
+  }
   notifyAuthChange();
   return info;
+}
+
+export async function silentRefreshGoogleDrive(): Promise<boolean> {
+  const clientId = getGoogleClientId().trim();
+  const hint = getSavedDriveEmail();
+  if (!clientId || !hint) return false;
+
+  try {
+    await loadGisScript();
+    const oauth2 = window.google?.accounts?.oauth2;
+    if (!oauth2) return false;
+
+    const tokenResp = await new Promise<GoogleTokenResponse>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error('timeout')), 6000);
+      const client = oauth2.initTokenClient({
+        client_id: clientId,
+        scope: DRIVE_SCOPE,
+        hint,
+        callback: (resp) => {
+          window.clearTimeout(timer);
+          if (resp.error || !resp.access_token) {
+            reject(new Error(resp.error || 'silent refresh failed'));
+            return;
+          }
+          resolve(resp);
+        },
+        error_callback: () => {
+          window.clearTimeout(timer);
+          reject(new Error('silent refresh blocked'));
+        },
+      });
+      client.requestAccessToken({ prompt: 'none' });
+    });
+
+    if (tokenResp.access_token) {
+      const expiresInMs = (tokenResp.expires_in ?? 3500) * 1000;
+      saveStoredToken({
+        accessToken: tokenResp.access_token,
+        expiresAt: Date.now() + expiresInMs,
+      });
+      scheduleSilentRefresh();
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function disconnectGoogleDrive(): void {
@@ -290,8 +383,13 @@ export function disconnectGoogleDrive(): void {
   accountCache = null;
   rootFolderIdCache = null;
   roomFolderCache.clear();
+  if (refreshTimer !== null) {
+    window.clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
   try {
     localStorage.removeItem(WAS_CONNECTED_STORAGE_KEY);
+    localStorage.removeItem(EMAIL_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
@@ -653,4 +751,41 @@ export async function downloadDriveFileBlob(fileId: string): Promise<Blob> {
     throw new Error('Failed to load file from Google Drive');
   }
   return res.blob();
+}
+
+export async function deleteDriveFile(fileId: string): Promise<void> {
+  const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok && res.status !== 404) {
+    throw new Error('Failed to delete file from Google Drive');
+  }
+}
+
+export async function renameDriveFile(fileId: string, newName: string): Promise<void> {
+  const clean = newName.trim();
+  if (!clean) return;
+  const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+    body: JSON.stringify({ name: clean }),
+  });
+  if (!res.ok) {
+    throw new Error('Failed to rename file in Google Drive');
+  }
+}
+
+export async function deleteDriveRoomFolder(roomCode: string): Promise<void> {
+  if (!isDriveConnected()) return;
+  const normalized = roomCode.trim().toUpperCase();
+  const rootId = await findFolder(ROOT_FOLDER_NAME);
+  if (!rootId) return;
+  const folderId = await findFolder(normalized, rootId);
+  if (!folderId) return;
+  await deleteDriveFile(folderId);
+  roomFolderCache.delete(normalized);
+}
+
+export function getDriveFileWebUrl(fileId: string): string {
+  return `https://drive.google.com/file/d/${fileId}/view`;
 }

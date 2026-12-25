@@ -116,6 +116,40 @@ export async function decryptString(
   return new TextDecoder().decode(plainBuffer);
 }
 
+export async function encryptBytesToBase64(
+  key: CryptoKey | null,
+  chunk: ArrayBuffer
+): Promise<{ enc: boolean; iv?: string; data: string }> {
+  if (!key) {
+    return { enc: false, data: bytesToBase64(new Uint8Array(chunk)) };
+  }
+  const ivBuffer = new ArrayBuffer(IV_LENGTH);
+  const iv = new Uint8Array(ivBuffer);
+  crypto.getRandomValues(iv);
+  const cipherBuffer = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, chunk);
+  return {
+    enc: true,
+    iv: bytesToBase64(iv),
+    data: bytesToBase64(new Uint8Array(cipherBuffer)),
+  };
+}
+
+export async function decryptBase64ToBytes(
+  key: CryptoKey | null,
+  enc: boolean,
+  dataBase64: string,
+  ivBase64?: string
+): Promise<Uint8Array<ArrayBuffer>> {
+  const bytes = base64ToBytes(dataBase64);
+  if (!enc) return bytes;
+  if (!key || !ivBase64) {
+    throw new Error('Encrypted relay chunk missing key or IV');
+  }
+  const iv = base64ToBytes(ivBase64);
+  const plainBuffer = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, bytes);
+  return new Uint8Array(plainBuffer);
+}
+
 export async function packBinaryChunk(
   chunk: ArrayBuffer,
   key: CryptoKey | null

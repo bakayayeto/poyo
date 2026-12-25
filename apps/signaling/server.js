@@ -216,7 +216,9 @@ wss.on('connection', (ws) => {
       type === 'offer' ||
       type === 'answer' ||
       type === 'ice-candidate' ||
-      type === 'note-relay'
+      type === 'note-relay' ||
+      type === 'file-relay-meta' ||
+      type === 'file-relay-chunk'
     ) {
       const roomId = client.roomId || normalizeRoomId(msg.roomId);
       if (!roomId) return;

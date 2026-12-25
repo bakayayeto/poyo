@@ -8,7 +8,7 @@ export type DeviceType = 'mobile' | 'desktop';
 
 export type TransferDirection = 'out' | 'in';
 
-export type TransferStatus = 'queued' | 'transferring' | 'complete' | 'error';
+export type TransferStatus = 'queued' | 'transferring' | 'paused' | 'complete' | 'error';
 
 export interface FileTransferItem {
   id: string;
@@ -24,6 +24,8 @@ export interface FileTransferItem {
   device?: DeviceType;
   sha256?: string;
   verifiedLossless?: boolean;
+  streamedToDisk?: boolean;
+  viaRelay?: boolean;
   downloadUrl?: string;
   driveFileId?: string;
   driveSyncState?: 'saving' | 'saved' | 'remote' | 'loading';
@@ -49,8 +51,18 @@ export interface FileMetaPayload {
   size: number;
   mimeType: string;
   totalChunks: number;
+  startOffset?: number;
   device?: DeviceType;
   sha256?: string;
+}
+
+export interface DriveSharedFilePayload {
+  id: string;
+  driveFileId: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  device?: DeviceType;
 }
 
 export type NotesAppMessage =
@@ -60,7 +72,9 @@ export type NotesAppMessage =
   | { type: 'note-delete'; id: string }
   | { type: 'notes-sync'; notes: NoteRecord[]; roomTitle?: string }
   | { type: 'room-title'; title: string }
+  | { type: 'drive-file-shared'; file: DriveSharedFilePayload }
   | { type: 'file-meta'; meta: FileMetaPayload }
+  | { type: 'file-resume-req'; id: string; offset: number }
   | { type: 'file-complete'; id: string };
 
 export type NotesWireMessage =
@@ -77,6 +91,15 @@ export interface RelayNoteEnvelope {
   raw?: NotesAppMessage;
 }
 
+export interface RelayFileChunkEnvelope {
+  id: string;
+  seq: number;
+  total: number;
+  enc: boolean;
+  iv?: string;
+  data: string; // base64 encrypted or raw chunk bytes
+}
+
 export interface SignalingMessage {
   type:
     | 'join'
@@ -87,7 +110,9 @@ export interface SignalingMessage {
     | 'answer'
     | 'ice-candidate'
     | 'leave'
-    | 'note-relay';
+    | 'note-relay'
+    | 'file-relay-meta'
+    | 'file-relay-chunk';
   msgId?: string;
   roomId: string;
   peerId?: string;
@@ -96,4 +121,6 @@ export interface SignalingMessage {
   sdp?: RTCSessionDescriptionInit;
   candidate?: RTCIceCandidateInit;
   relayNote?: RelayNoteEnvelope;
+  relayFileMeta?: FileMetaPayload;
+  relayFileChunk?: RelayFileChunkEnvelope;
 }

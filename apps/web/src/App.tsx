@@ -1,4 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import {
+  isDriveConnected,
+  silentRefreshGoogleDrive,
+  wasDriveConnectedPreviously,
+} from './cloud/googleDrive';
 import { LandingGate } from './components/LandingGate';
 import { Workspace } from './components/Workspace';
 import { generateRoomCode, normalizeRoomCode } from './utils/format';
@@ -27,6 +32,13 @@ export default function App() {
   const [initialCode, setInitialCode] = useState<string>(
     () => urlRoom ?? generateRoomCode()
   );
+
+  // Attempt silent Google Drive token renewal on launch if previously connected
+  useEffect(() => {
+    if (!isDriveConnected() && wasDriveConnectedPreviously()) {
+      void silentRefreshGoogleDrive();
+    }
+  }, []);
 
   const handleEnterRoom = (roomCode: string) => {
     const normalized = normalizeRoomCode(roomCode);

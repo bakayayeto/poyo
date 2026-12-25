@@ -112,7 +112,12 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    if (type === 'offer' || type === 'answer' || type === 'ice-candidate') {
+    if (
+      type === 'offer' ||
+      type === 'answer' ||
+      type === 'ice-candidate' ||
+      type === 'note-relay'
+    ) {
       const roomId = client.roomId || normalizeRoomId(msg.roomId);
       if (!roomId) return;
 

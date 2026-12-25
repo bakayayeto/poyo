@@ -1,14 +1,18 @@
 import type {
+  ConnectionTransport,
+  DeviceType,
   FileMetaPayload,
   NotesAppMessage,
   NotesWireMessage,
   PeerStatus,
+  RelayNoteEnvelope,
   SignalingMessage,
   SignalingMode,
 } from '../types';
-import { generateId } from '../utils/format';
+import { detectDeviceType, generateId } from '../utils/format';
 import {
   decryptString,
+  deriveRoomKey,
   encryptString,
   exportKeyBase64,
   generateEphemeralKey,
@@ -21,9 +25,10 @@ import {
   sendFileOverChannel,
   type TransferProgress,
 } from './fileTransfer';
+import { MqttRelay } from './mqttRelay';
 
 export interface PeerManagerCallbacks {
-  onStatusChange: (status: PeerStatus) => void;
+  onStatusChange: (status: PeerStatus, transport: ConnectionTransport) => void;
   onSignalingModeChange: (mode: SignalingMode) => void;
   onEncryptionChange: (enabled: boolean) => void;
   onNotesMessage: (message: NotesAppMessage) => void;
@@ -41,10 +46,15 @@ interface OutgoingQueueItem {
   file: File;
 }
 
+const DISCOVERY_INTERVAL_MS = 3500;
+const ICE_GATHER_WAIT_MS = 1000;
+
 function buildIceServers(): RTCIceServer[] {
   const servers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ];
 
   const turnUrl = import.meta.env.VITE_TURN_URL?.trim();
@@ -62,8 +72,7 @@ function buildIceServers(): RTCIceServer[] {
 }
 
 function hashTopic(roomId: string): string {
-  // Deterministic 64-bit FNV-1a pair for collision-resistant, opaque topic name
-  const seed = `poyo-rtc-v1::${roomId.trim().toUpperCase()}`;
+  const seed = `poyo-rtc-v2::${roomId.trim().toUpperCase()}`;
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   for (let i = 0; i < seed.length; i++) {
@@ -75,7 +84,7 @@ function hashTopic(roomId: string): string {
   }
   const part1 = (h1 >>> 0).toString(16).padStart(8, '0');
   const part2 = (h2 >>> 0).toString(16).padStart(8, '0');
-  return `poyo-sig-${part1}${part2}`;
+  return `poyo/v2/${part1}${part2}`;
 }
 
 function isLocalhostOrigin(): boolean {
@@ -83,15 +92,43 @@ function isLocalhostOrigin(): boolean {
   return host === 'localhost' || host === '127.0.0.1' || host === '::1';
 }
 
+function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
+  if (pc.iceGatheringState === 'complete') {
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      pc.removeEventListener('icegatheringstatechange', onStateChange);
+      resolve();
+    };
+
+    const onStateChange = () => {
+      if (pc.iceGatheringState === 'complete') {
+        finish();
+      }
+    };
+
+    const timer = window.setTimeout(finish, timeoutMs);
+    pc.addEventListener('icegatheringstatechange', onStateChange);
+  });
+}
+
 export class PeerManager {
   private readonly roomId: string;
   private readonly peerId: string;
   private readonly relayTopic: string;
+  private readonly deviceType: DeviceType;
   private readonly callbacks: PeerManagerCallbacks;
 
   private ws: WebSocket | null = null;
   private wsConnectTimer: number | null = null;
-  private relayWs: WebSocket | null = null;
+  private mqttRelay: MqttRelay | null = null;
+  private discoveryTimer: number | null = null;
   private broadcastChannel: BroadcastChannel | null = null;
   private signalingMode: SignalingMode = 'ws';
   private seenMsgIds = new Set<string>();
@@ -100,9 +137,12 @@ export class PeerManager {
   private filesChannel: RTCDataChannel | null = null;
   private notesChannel: RTCDataChannel | null = null;
   private remotePeerId: string | null = null;
+  private relayPeerDetected = false;
   private isInitiator = false;
   private pendingIceCandidates: RTCIceCandidateInit[] = [];
+  private pendingNotesQueue: NotesAppMessage[] = [];
 
+  private roomKeyPromise: Promise<CryptoKey | null>;
   private e2eKey: CryptoKey | null = null;
   private e2eActive = false;
   private remoteSupportsCrypto = false;
@@ -117,7 +157,9 @@ export class PeerManager {
     this.roomId = roomId.trim().toUpperCase();
     this.peerId = generateId();
     this.relayTopic = hashTopic(this.roomId);
+    this.deviceType = detectDeviceType();
     this.callbacks = callbacks;
+    this.roomKeyPromise = deriveRoomKey(this.roomId);
 
     this.fileReceiver = new FileReceiver(
       () => (this.e2eActive ? this.e2eKey : null),
@@ -133,7 +175,11 @@ export class PeerManager {
 
   connect(): void {
     this.destroyed = false;
-    this.callbacks.onStatusChange('waiting');
+    this.relayPeerDetected = false;
+    this.emitStatus();
+
+    document.addEventListener('visibilitychange', this.handleVisibilityOrOnline);
+    window.addEventListener('online', this.handleVisibilityOrOnline);
 
     const configuredUrl = import.meta.env.VITE_SIGNALING_URL?.trim();
     if (configuredUrl) {
@@ -146,17 +192,22 @@ export class PeerManager {
       return;
     }
 
-    // Hosted HTTPS site without a dedicated signaling server:
-    // pair across devices via public WSS relay + BroadcastChannel for instant local tabs.
     this.activateRelayAndLocalFallback();
   }
 
   disconnect(): void {
     this.destroyed = true;
 
+    document.removeEventListener('visibilitychange', this.handleVisibilityOrOnline);
+    window.removeEventListener('online', this.handleVisibilityOrOnline);
+
     if (this.wsConnectTimer !== null) {
       window.clearTimeout(this.wsConnectTimer);
       this.wsConnectTimer = null;
+    }
+    if (this.discoveryTimer !== null) {
+      window.clearInterval(this.discoveryTimer);
+      this.discoveryTimer = null;
     }
 
     this.sendSignal({ type: 'leave', roomId: this.roomId, peerId: this.peerId });
@@ -174,18 +225,9 @@ export class PeerManager {
       this.ws = null;
     }
 
-    if (this.relayWs) {
-      this.relayWs.onopen = null;
-      this.relayWs.onmessage = null;
-      this.relayWs.onerror = null;
-      this.relayWs.onclose = null;
-      if (
-        this.relayWs.readyState === WebSocket.OPEN ||
-        this.relayWs.readyState === WebSocket.CONNECTING
-      ) {
-        this.relayWs.close();
-      }
-      this.relayWs = null;
+    if (this.mqttRelay) {
+      this.mqttRelay.disconnect();
+      this.mqttRelay = null;
     }
 
     if (this.broadcastChannel) {
@@ -195,7 +237,9 @@ export class PeerManager {
     }
 
     this.outgoingQueue = [];
+    this.pendingNotesQueue = [];
     this.isSendingFiles = false;
+    this.relayPeerDetected = false;
     this.seenMsgIds.clear();
     this.fileReceiver.reset();
   }
@@ -206,9 +250,31 @@ export class PeerManager {
   }
 
   async sendNotesAppMessage(message: NotesAppMessage): Promise<void> {
-    if (!this.notesChannel || this.notesChannel.readyState !== 'open') {
+    const isP2POpen = this.notesChannel?.readyState === 'open';
+
+    if (isP2POpen && this.notesChannel) {
+      await this.sendDirectNotesMessage(this.notesChannel, message);
       return;
     }
+
+    if (
+      message.type === 'note-add' ||
+      message.type === 'note-pin' ||
+      message.type === 'note-delete' ||
+      message.type === 'notes-sync'
+    ) {
+      if (this.pendingNotesQueue.length < 100) {
+        this.pendingNotesQueue.push(message);
+      }
+      await this.sendNoteOverRelay(message);
+    }
+  }
+
+  private async sendDirectNotesMessage(
+    channel: RTCDataChannel,
+    message: NotesAppMessage
+  ): Promise<void> {
+    if (channel.readyState !== 'open') return;
 
     if (this.e2eActive && this.e2eKey) {
       const encrypted = await encryptString(this.e2eKey, JSON.stringify(message));
@@ -217,11 +283,81 @@ export class PeerManager {
         iv: encrypted.iv,
         data: encrypted.data,
       };
-      this.notesChannel.send(JSON.stringify(wire));
+      channel.send(JSON.stringify(wire));
       return;
     }
 
-    this.notesChannel.send(JSON.stringify(message));
+    channel.send(JSON.stringify(message));
+  }
+
+  private async sendNoteOverRelay(message: NotesAppMessage): Promise<void> {
+    const roomKey = await this.roomKeyPromise;
+    let relayNote: RelayNoteEnvelope;
+
+    if (roomKey) {
+      const encrypted = await encryptString(roomKey, JSON.stringify(message));
+      relayNote = { enc: true, iv: encrypted.iv, data: encrypted.data };
+    } else {
+      relayNote = { enc: false, raw: message };
+    }
+
+    this.sendSignal({
+      type: 'note-relay',
+      roomId: this.roomId,
+      peerId: this.peerId,
+      relayNote,
+    });
+  }
+
+  private isP2PReady(): boolean {
+    return (
+      this.filesChannel?.readyState === 'open' &&
+      this.notesChannel?.readyState === 'open'
+    );
+  }
+
+  private emitStatus(): void {
+    if (this.isP2PReady()) {
+      this.callbacks.onStatusChange('connected', 'p2p');
+      return;
+    }
+    if (this.relayPeerDetected) {
+      this.callbacks.onStatusChange('connected', 'relay');
+      return;
+    }
+    if (this.pc && this.remotePeerId) {
+      this.callbacks.onStatusChange('connecting', 'none');
+      return;
+    }
+    this.callbacks.onStatusChange('waiting', 'none');
+  }
+
+  private handleVisibilityOrOnline = (): void => {
+    if (this.destroyed || document.visibilityState === 'hidden') return;
+
+    if (this.signalingMode !== 'ws' && this.mqttRelay) {
+      this.mqttRelay.ensureConnected();
+    }
+
+    if (!this.isP2PReady()) {
+      this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
+    }
+  };
+
+  private startDiscoveryBeacon(): void {
+    if (this.discoveryTimer !== null) return;
+    this.discoveryTimer = window.setInterval(() => {
+      if (this.destroyed) return;
+      if (this.isP2PReady()) return;
+
+      if (
+        !this.pc ||
+        this.pc.connectionState === 'failed' ||
+        this.pc.connectionState === 'closed'
+      ) {
+        this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
+      }
+    }, DISCOVERY_INTERVAL_MS);
   }
 
   private initCustomWebSocketSignaling(signalingUrl: string): void {
@@ -235,7 +371,7 @@ export class PeerManager {
           ws.close();
           this.activateRelayAndLocalFallback();
         }
-      }, 1500);
+      }, 1200);
 
       ws.onopen = () => {
         opened = true;
@@ -306,44 +442,37 @@ export class PeerManager {
       } satisfies SignalingMessage);
     }
 
-    if (this.relayWs) return;
-
-    try {
-      const relay = new WebSocket(`wss://ntfy.sh/${this.relayTopic}/ws`);
-      this.relayWs = relay;
-
-      relay.onmessage = (event) => {
-        if (typeof event.data !== 'string') return;
-        try {
-          const envelope = JSON.parse(event.data) as { event?: string; message?: string };
-          if (envelope.event === 'open') {
-            if (this.destroyed) return;
-            this.signalingMode = 'relay';
-            this.callbacks.onSignalingModeChange('relay');
-            this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
-            return;
-          }
-          if (envelope.event === 'message' && typeof envelope.message === 'string') {
-            const msg = JSON.parse(envelope.message) as SignalingMessage;
+    if (!this.mqttRelay) {
+      const relay = new MqttRelay(this.relayTopic, {
+        onReady: () => {
+          if (this.destroyed) return;
+          this.signalingMode = 'relay';
+          this.callbacks.onSignalingModeChange('relay');
+          this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
+        },
+        onMessage: (raw) => {
+          if (this.destroyed) return;
+          try {
+            const msg = JSON.parse(raw) as SignalingMessage;
             if (!msg || msg.peerId === this.peerId) return;
             if (msg.targetId && msg.targetId !== this.peerId) return;
             void this.handleSignalingMessage(msg);
+          } catch {
+            // Ignore malformed relay payloads
           }
-        } catch {
-          // Ignore non-JSON relay frames
-        }
-      };
-
-      relay.onerror = () => {
-        if (!this.destroyed && this.signalingMode !== 'local') {
-          this.signalingMode = 'local';
-          this.callbacks.onSignalingModeChange('local');
-        }
-      };
-    } catch {
-      this.signalingMode = 'local';
-      this.callbacks.onSignalingModeChange('local');
+        },
+        onDisconnect: () => {
+          if (!this.destroyed && this.signalingMode === 'relay') {
+            this.signalingMode = 'local';
+            this.callbacks.onSignalingModeChange('local');
+          }
+        },
+      });
+      this.mqttRelay = relay;
+      relay.connect();
     }
+
+    this.startDiscoveryBeacon();
   }
 
   private sendSignal(message: SignalingMessage): void {
@@ -360,14 +489,8 @@ export class PeerManager {
       this.broadcastChannel.postMessage(withId);
     }
 
-    if (this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
-      void fetch(`https://ntfy.sh/${this.relayTopic}`, {
-        method: 'POST',
-        body: JSON.stringify(withId),
-        keepalive: withId.type === 'leave',
-      }).catch(() => {
-        // Relay post failed; local BroadcastChannel remains active
-      });
+    if (this.mqttRelay && this.mqttRelay.isReady) {
+      this.mqttRelay.publish(JSON.stringify(withId));
     }
   }
 
@@ -377,24 +500,54 @@ export class PeerManager {
     if (msg.msgId) {
       if (this.seenMsgIds.has(msg.msgId)) return;
       this.seenMsgIds.add(msg.msgId);
-      if (this.seenMsgIds.size > 200) {
+      if (this.seenMsgIds.size > 300) {
         const first = this.seenMsgIds.values().next().value;
         if (first) this.seenMsgIds.delete(first);
       }
     }
 
     switch (msg.type) {
+      case 'note-relay': {
+        if (!msg.relayNote) return;
+        this.relayPeerDetected = true;
+        this.emitStatus();
+        try {
+          if (msg.relayNote.enc && msg.relayNote.iv && msg.relayNote.data) {
+            const roomKey = await this.roomKeyPromise;
+            if (!roomKey) return;
+            const plaintext = await decryptString(
+              roomKey,
+              msg.relayNote.iv,
+              msg.relayNote.data
+            );
+            const appMessage = JSON.parse(plaintext) as NotesAppMessage;
+            this.dispatchAppMessage(appMessage);
+          } else if (msg.relayNote.raw) {
+            this.dispatchAppMessage(msg.relayNote.raw);
+          }
+        } catch {
+          // Ignore undecryptable relay note
+        }
+        break;
+      }
+
       case 'joined': {
         const otherPeer = msg.peers?.find((id) => id !== this.peerId);
         if (otherPeer) {
+          this.relayPeerDetected = true;
           await this.pairWithPeer(otherPeer);
         }
         break;
       }
 
       case 'join': {
-        // Received via BroadcastChannel or public WSS relay from another peer
         if (!msg.peerId || msg.peerId === this.peerId) return;
+        const alreadyConnectedToSamePeer =
+          this.remotePeerId === msg.peerId && this.isP2PReady();
+        if (alreadyConnectedToSamePeer) return;
+
+        this.relayPeerDetected = true;
+        this.emitStatus();
         this.sendSignal({
           type: 'peer-joined',
           roomId: this.roomId,
@@ -407,15 +560,29 @@ export class PeerManager {
 
       case 'peer-joined': {
         if (!msg.peerId || msg.peerId === this.peerId) return;
+        this.relayPeerDetected = true;
+        this.emitStatus();
         await this.pairWithPeer(msg.peerId);
         break;
       }
 
       case 'offer': {
         if (!msg.peerId || !msg.sdp) return;
-        if (this.remotePeerId && this.remotePeerId !== msg.peerId) return;
+        if (this.remotePeerId && this.remotePeerId !== msg.peerId && this.isP2PReady()) {
+          return;
+        }
+
+        if (
+          this.pc &&
+          (this.pc.signalingState !== 'stable' ||
+            this.pc.connectionState === 'failed' ||
+            this.pc.connectionState === 'closed')
+        ) {
+          this.cleanupPeerConnection();
+        }
 
         this.remotePeerId = msg.peerId;
+        this.relayPeerDetected = true;
         this.isInitiator = false;
 
         if (!this.pc) {
@@ -425,19 +592,25 @@ export class PeerManager {
         const pc = this.pc;
         if (!pc) return;
 
-        this.callbacks.onStatusChange('connecting');
+        this.emitStatus();
         await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
         await this.flushIceCandidates();
 
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
 
+        if (this.signalingMode === 'relay') {
+          await waitForIceGathering(pc, ICE_GATHER_WAIT_MS);
+        }
+
+        if (this.destroyed || this.pc !== pc) return;
+        const finalAnswer = pc.localDescription ?? answer;
         this.sendSignal({
           type: 'answer',
           roomId: this.roomId,
           peerId: this.peerId,
           targetId: msg.peerId,
-          sdp: answer,
+          sdp: { type: finalAnswer.type, sdp: finalAnswer.sdp },
         });
         break;
       }
@@ -467,8 +640,9 @@ export class PeerManager {
       case 'peer-left':
       case 'leave': {
         if (msg.peerId && msg.peerId === this.remotePeerId) {
+          this.relayPeerDetected = false;
           this.cleanupPeerConnection();
-          this.callbacks.onStatusChange('waiting');
+          this.emitStatus();
         }
         break;
       }
@@ -476,30 +650,42 @@ export class PeerManager {
   }
 
   private async pairWithPeer(otherPeerId: string): Promise<void> {
-    if (this.remotePeerId === otherPeerId && this.pc) {
+    if (
+      this.remotePeerId === otherPeerId &&
+      this.pc &&
+      this.pc.connectionState !== 'failed' &&
+      this.pc.connectionState !== 'closed'
+    ) {
       return;
     }
 
     this.cleanupPeerConnection();
     this.remotePeerId = otherPeerId;
 
-    // Deterministic tie-breaker avoids offer glare between simultaneous joiners
     const shouldInitiate = this.peerId > otherPeerId;
     this.isInitiator = shouldInitiate;
 
     this.createPeerConnection(shouldInitiate);
-    this.callbacks.onStatusChange('connecting');
+    this.emitStatus();
 
     if (shouldInitiate && this.pc) {
-      const offer = await this.pc.createOffer();
-      await this.pc.setLocalDescription(offer);
+      const pc = this.pc;
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      if (this.signalingMode === 'relay') {
+        await waitForIceGathering(pc, ICE_GATHER_WAIT_MS);
+      }
+
+      if (this.destroyed || this.pc !== pc) return;
+      const finalOffer = pc.localDescription ?? offer;
 
       this.sendSignal({
         type: 'offer',
         roomId: this.roomId,
         peerId: this.peerId,
         targetId: otherPeerId,
-        sdp: offer,
+        sdp: { type: finalOffer.type, sdp: finalOffer.sdp },
       });
     }
   }
@@ -536,7 +722,7 @@ export class PeerManager {
         this.updateChannelReadiness();
       } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
         this.cleanupPeerConnection();
-        this.callbacks.onStatusChange('waiting');
+        this.emitStatus();
       }
     };
 
@@ -575,6 +761,7 @@ export class PeerManager {
     channel.onclose = () => {
       if (this.filesChannel === channel) {
         this.filesChannel = null;
+        this.emitStatus();
       }
     };
   }
@@ -585,6 +772,7 @@ export class PeerManager {
     channel.onopen = () => {
       this.updateChannelReadiness();
       this.startCryptoHandshake();
+      void this.flushPendingNotes();
     };
 
     channel.onmessage = (event) => {
@@ -595,16 +783,21 @@ export class PeerManager {
     channel.onclose = () => {
       if (this.notesChannel === channel) {
         this.notesChannel = null;
+        this.emitStatus();
       }
     };
   }
 
-  private updateChannelReadiness(): void {
-    const filesOpen = this.filesChannel?.readyState === 'open';
-    const notesOpen = this.notesChannel?.readyState === 'open';
-    if (filesOpen && notesOpen) {
-      this.callbacks.onStatusChange('connected');
+  private async flushPendingNotes(): Promise<void> {
+    if (!this.notesChannel || this.notesChannel.readyState !== 'open') return;
+    const queued = this.pendingNotesQueue.splice(0);
+    for (const msg of queued) {
+      await this.sendDirectNotesMessage(this.notesChannel, msg);
     }
+  }
+
+  private updateChannelReadiness(): void {
+    this.emitStatus();
   }
 
   private startCryptoHandshake(): void {
@@ -713,6 +906,7 @@ export class PeerManager {
           await sendFileOverChannel({
             id: item.id,
             file: item.file,
+            device: this.deviceType,
             filesChannel: this.filesChannel,
             sendControl: (message) => this.sendNotesAppMessage(message),
             getKey: () => (this.e2eActive ? this.e2eKey : null),

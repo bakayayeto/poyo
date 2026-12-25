@@ -1,4 +1,4 @@
-import type { FileMetaPayload, NotesAppMessage } from '../types';
+import type { DeviceType, FileMetaPayload, NotesAppMessage } from '../types';
 import { packBinaryChunk, unpackBinaryChunk } from './crypto';
 
 export const CHUNK_SIZE = 64 * 1024; // 64 KB
@@ -47,12 +47,13 @@ function waitForBufferedAmountLow(channel: RTCDataChannel): Promise<void> {
 export async function sendFileOverChannel(params: {
   id: string;
   file: File;
+  device: DeviceType;
   filesChannel: RTCDataChannel;
   sendControl: (message: NotesAppMessage) => Promise<void>;
   getKey: () => CryptoKey | null;
   onProgress: (progress: TransferProgress) => void;
 }): Promise<void> {
-  const { id, file, filesChannel, sendControl, getKey, onProgress } = params;
+  const { id, file, device, filesChannel, sendControl, getKey, onProgress } = params;
 
   if (filesChannel.readyState !== 'open') {
     throw new Error('Peer file channel is not open');
@@ -65,6 +66,7 @@ export async function sendFileOverChannel(params: {
     size: file.size,
     mimeType: file.type || 'application/octet-stream',
     totalChunks,
+    device,
   };
 
   await sendControl({ type: 'file-meta', meta });

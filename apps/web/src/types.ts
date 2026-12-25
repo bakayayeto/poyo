@@ -1,6 +1,10 @@
 export type PeerStatus = 'waiting' | 'connecting' | 'connected';
 
+export type ConnectionTransport = 'none' | 'relay' | 'p2p';
+
 export type SignalingMode = 'ws' | 'relay' | 'local';
+
+export type DeviceType = 'mobile' | 'desktop';
 
 export type TransferDirection = 'out' | 'in';
 
@@ -17,6 +21,7 @@ export interface FileTransferItem {
   percent: number;
   bytesTransferred: number;
   speedMbps: number;
+  device?: DeviceType;
   downloadUrl?: string;
   error?: string;
 }
@@ -26,6 +31,7 @@ export interface NoteRecord {
   text: string;
   createdAt: number;
   pinned: boolean;
+  device?: DeviceType;
 }
 
 export interface NoteItem extends NoteRecord {
@@ -38,6 +44,7 @@ export interface FileMetaPayload {
   size: number;
   mimeType: string;
   totalChunks: number;
+  device?: DeviceType;
 }
 
 export type NotesAppMessage =
@@ -55,8 +62,24 @@ export type NotesWireMessage =
   | { type: 'enc'; iv: string; data: string }
   | NotesAppMessage;
 
+export interface RelayNoteEnvelope {
+  enc: boolean;
+  iv?: string;
+  data?: string;
+  raw?: NotesAppMessage;
+}
+
 export interface SignalingMessage {
-  type: 'join' | 'joined' | 'peer-joined' | 'peer-left' | 'offer' | 'answer' | 'ice-candidate' | 'leave';
+  type:
+    | 'join'
+    | 'joined'
+    | 'peer-joined'
+    | 'peer-left'
+    | 'offer'
+    | 'answer'
+    | 'ice-candidate'
+    | 'leave'
+    | 'note-relay';
   msgId?: string;
   roomId: string;
   peerId?: string;
@@ -64,4 +87,5 @@ export interface SignalingMessage {
   peers?: string[];
   sdp?: RTCSessionDescriptionInit;
   candidate?: RTCIceCandidateInit;
+  relayNote?: RelayNoteEnvelope;
 }

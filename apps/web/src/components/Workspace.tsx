@@ -8,8 +8,10 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import { usePwaInstall } from '../hooks/usePwaInstall';
 import { PeerManager } from '../p2p/peerManager';
 import type {
+  ConnectionTransport,
   FileTransferItem,
   NoteItem,
   NoteRecord,
@@ -19,12 +21,14 @@ import type {
 } from '../types';
 import {
   buildRoomUrl,
+  detectDeviceType,
   formatBytes,
   formatIndex,
   formatSpeed,
   formatTimestamp,
   generateId,
 } from '../utils/format';
+import { DeviceIcon } from './DeviceIcon';
 
 interface WorkspaceProps {
   roomCode: string;
@@ -103,11 +107,26 @@ async function copyToClipboard(value: string): Promise<boolean> {
   }
 }
 
+function isImageMime(mime: string, name: string): boolean {
+  if (mime.startsWith('image/')) return true;
+  return /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(name);
+}
+
+function isVideoMime(mime: string, name: string): boolean {
+  if (mime.startsWith('video/')) return true;
+  return /\.(mp4|webm|mov|m4v|ogv)$/i.test(name);
+}
+
 export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
+  const localDevice = useMemo(() => detectDeviceType(), []);
+  const { canPromptNative, isStandalone, isIos, triggerInstall } = usePwaInstall();
+
   const [peerStatus, setPeerStatus] = useState<PeerStatus>('waiting');
+  const [transport, setTransport] = useState<ConnectionTransport>('none');
   const [signalingMode, setSignalingMode] = useState<SignalingMode>('ws');
   const [e2eEncrypted, setE2eEncrypted] = useState<boolean>(false);
   const [mobileTab, setMobileTab] = useState<MobileTab>('beam');
+  const [showInstallHelp, setShowInstallHelp] = useState<boolean>(false);
 
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -174,7 +193,10 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
   useEffect(() => {
     const manager = new PeerManager(roomCode, {
-      onStatusChange: (status) => setPeerStatus(status),
+      onStatusChange: (status, nextTransport) => {
+        setPeerStatus(status);
+        setTransport(nextTransport);
+      },
       onSignalingModeChange: (mode) => setSignalingMode(mode),
       onEncryptionChange: (enabled) => setE2eEncrypted(enabled),
       onNotesMessage: handleNotesAppMessage,
@@ -194,6 +216,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             percent: 0,
             bytesTransferred: 0,
             speedMbps: 0,
+            device: meta.device,
           },
         ]);
       },
@@ -293,54 +316,64 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     };
   }, [roomCode, handleNotesAppMessage]);
 
-  // Sync cached notes once a peer connects
+  // Sync cached notes once a peer connects (over relay or direct P2P)
   useEffect(() => {
     if (peerStatus !== 'connected') return;
     const manager = peerRef.current;
     if (!manager || notesRef.current.length === 0) return;
 
-    const payload: NoteRecord[] = notesRef.current.map(({ id, text, createdAt, pinned }) => ({
-      id,
-      text,
-      createdAt,
-      pinned,
-    }));
+    const payload: NoteRecord[] = notesRef.current.map(
+      ({ id, text, createdAt, pinned, device }) => ({
+        id,
+        text,
+        createdAt,
+        pinned,
+        device,
+      })
+    );
 
     const timer = window.setTimeout(() => {
       void manager.sendNotesAppMessage({ type: 'notes-sync', notes: payload });
-    }, 200);
+    }, 250);
 
     return () => window.clearTimeout(timer);
-  }, [peerStatus]);
+  }, [peerStatus, transport]);
 
-  const queueFiles = useCallback((fileList: FileList | File[]) => {
-    const files = Array.from(fileList);
-    if (files.length === 0) return;
+  const queueFiles = useCallback(
+    (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
 
-    const queuedItems: Array<{ id: string; file: File }> = [];
-    const uiItems: FileTransferItem[] = [];
+      const queuedItems: Array<{ id: string; file: File }> = [];
+      const uiItems: FileTransferItem[] = [];
 
-    for (const file of files) {
-      transferCounterRef.current += 1;
-      const id = generateId();
-      queuedItems.push({ id, file });
-      uiItems.push({
-        id,
-        index: transferCounterRef.current,
-        name: file.name,
-        size: file.size,
-        mimeType: file.type || 'application/octet-stream',
-        direction: 'out',
-        status: 'queued',
-        percent: 0,
-        bytesTransferred: 0,
-        speedMbps: 0,
-      });
-    }
+      for (const file of files) {
+        transferCounterRef.current += 1;
+        const id = generateId();
+        const localUrl = URL.createObjectURL(file);
+        objectUrlsRef.current.push(localUrl);
+        queuedItems.push({ id, file });
+        uiItems.push({
+          id,
+          index: transferCounterRef.current,
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || 'application/octet-stream',
+          direction: 'out',
+          status: 'queued',
+          percent: 0,
+          bytesTransferred: 0,
+          speedMbps: 0,
+          device: localDevice,
+          downloadUrl: localUrl,
+        });
+      }
 
-    setTransfers((prev) => [...prev, ...uiItems]);
-    peerRef.current?.enqueueFiles(queuedItems);
-  }, []);
+      setTransfers((prev) => [...prev, ...uiItems]);
+      peerRef.current?.enqueueFiles(queuedItems);
+    },
+    [localDevice]
+  );
 
   const handleDragEnter = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
@@ -382,6 +415,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       text,
       createdAt: Date.now(),
       pinned: false,
+      device: localDevice,
     };
 
     setNotes((prev) => [{ ...record, sender: 'you' }, ...prev]);
@@ -447,6 +481,17 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     }
   };
 
+  const handleInstallClick = async () => {
+    if (canPromptNative) {
+      const outcome = await triggerInstall();
+      if (outcome !== 'manual') {
+        setShowInstallHelp(false);
+        return;
+      }
+    }
+    setShowInstallHelp((prev) => !prev);
+  };
+
   const sortedNotes = useMemo(() => {
     return [...notes].sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -458,7 +503,7 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
     <div className="h-dvh flex flex-col bg-[#fcfcfb] text-[#141413] overflow-hidden">
       {/* Top Strip: Fixed 48px height, bottom 1px hairline */}
       <header className="h-12 shrink-0 border-b border-[#141413] px-4 md:px-6 grid grid-cols-3 items-center">
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0">
           <span className="font-sans font-medium text-base lowercase tracking-[-0.03em] select-none">
             poyo
           </span>
@@ -478,9 +523,11 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             <span
               className="font-mono text-xs tabular flex items-center gap-1.5"
               title={
-                e2eEncrypted
-                  ? 'Connected · AES-GCM 256-bit E2E'
-                  : 'Connected · WebRTC DTLS'
+                transport === 'p2p'
+                  ? e2eEncrypted
+                    ? 'Direct P2P · AES-GCM 256-bit E2E'
+                    : 'Direct P2P · WebRTC DTLS'
+                  : 'Encrypted relay active · establishing direct P2P'
               }
             >
               <span className="text-[#d9381e] leading-none">■</span>
@@ -503,7 +550,17 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           )}
         </div>
 
-        <div className="flex items-center justify-end">
+        <div className="flex items-center justify-end gap-4">
+          {!isStandalone && (
+            <button
+              type="button"
+              onClick={() => void handleInstallClick()}
+              className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+              title="Install poyo on mobile or desktop"
+            >
+              install
+            </button>
+          )}
           <button
             type="button"
             onClick={onLeave}
@@ -513,6 +570,25 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           </button>
         </div>
       </header>
+
+      {/* Optional inline install guide bar */}
+      {showInstallHelp && !isStandalone && (
+        <div className="shrink-0 border-b border-[#141413] px-4 md:px-6 py-2 flex items-center justify-between gap-4 font-mono text-[11px] bg-[#fcfcfb] text-[#141413]">
+          <span>
+            {isIos
+              ? 'iphone / ipad: tap share → add to home screen to install poyo.'
+              : 'install app: open browser menu (⋮) → install poyo / add to home screen.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowInstallHelp(false)}
+            className="text-[#6b6b66] hover:text-[#141413] cursor-pointer shrink-0"
+            aria-label="Dismiss install tip"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {/* Mobile Tab Bar */}
       <nav
@@ -568,7 +644,9 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
               </h2>
             </div>
             <span className="font-mono text-[11px] tabular text-[#6b6b66]">
-              {transfers.length > 0 ? `${formatIndex(transfers.length)} files` : '64 kb chunks'}
+              {transfers.length > 0
+                ? `${formatIndex(transfers.length)} files · lossless`
+                : 'original quality · lossless'}
             </span>
           </div>
 
@@ -590,17 +668,19 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             type="button"
             onClick={() => fileInputRef.current?.click()}
             className={`w-full shrink-0 border-b border-[#141413] px-6 text-center cursor-pointer hover:bg-[#141413]/[0.03] focus:outline-none ${
-              transfers.length === 0 ? 'flex-1 flex flex-col items-center justify-center' : 'py-10'
+              transfers.length === 0 ? 'flex-1 flex flex-col items-center justify-center' : 'py-9'
             }`}
           >
             <span className="font-mono text-xs text-[#141413] tracking-tight">
               {isDragging ? 'release to beam' : 'drop files or click to select'}
             </span>
-            {peerStatus !== 'connected' && (
-              <span className="mt-2 block font-mono text-[11px] text-[#6b6b66]">
-                waiting for peer · files queue automatically
-              </span>
-            )}
+            <span className="mt-2 block font-mono text-[11px] text-[#6b6b66]">
+              {transport === 'p2p'
+                ? 'bit-for-bit original quality · no compression'
+                : peerStatus === 'connected'
+                  ? 'linking direct p2p channel for lossless files…'
+                  : 'waiting for peer · files queue automatically'}
+            </span>
           </button>
 
           {/* Chronological transfer list */}
@@ -609,16 +689,26 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
               <ul>
                 {transfers.map((item) => {
                   const isActive = item.status === 'transferring' || item.status === 'queued';
+                  const showImage =
+                    item.status === 'complete' &&
+                    item.downloadUrl &&
+                    isImageMime(item.mimeType, item.name);
+                  const showVideo =
+                    item.status === 'complete' &&
+                    item.downloadUrl &&
+                    isVideoMime(item.mimeType, item.name);
+
                   return (
                     <li
                       key={item.id}
                       className="px-4 md:px-6 py-3.5 border-b border-[rgba(20,20,19,0.2)]"
                     >
-                      <div className="flex items-baseline justify-between gap-4">
-                        <div className="flex items-baseline gap-3 min-w-0">
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-2.5 min-w-0">
                           <span className="font-mono text-xs tabular text-[#6b6b66] shrink-0">
                             {formatIndex(item.index)}
                           </span>
+                          <DeviceIcon device={item.device} />
                           <span
                             className="text-sm text-[#141413] truncate"
                             title={item.name}
@@ -651,10 +741,33 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                         </div>
                       )}
 
+                      {/* Original-resolution lossless image/video preview */}
+                      {showImage && (
+                        <div className="mt-3">
+                          <img
+                            src={item.downloadUrl}
+                            alt={item.name}
+                            className="max-h-56 w-auto max-w-full border border-[rgba(20,20,19,0.2)] object-contain bg-[#fcfcfb]"
+                          />
+                        </div>
+                      )}
+
+                      {showVideo && (
+                        <div className="mt-3">
+                          <video
+                            src={item.downloadUrl}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            className="max-h-56 w-full border border-[rgba(20,20,19,0.2)] bg-[#141413]"
+                          />
+                        </div>
+                      )}
+
                       {item.status === 'complete' && (
-                        <div className="mt-2 flex items-center justify-between font-mono text-[11px] tabular text-[#6b6b66]">
+                        <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] tabular text-[#6b6b66]">
                           <span>
-                            {item.direction === 'out' ? 'sent' : 'received'}
+                            {item.direction === 'out' ? 'sent' : 'received'} · original quality
                             {item.speedMbps > 0 ? ` · ${formatSpeed(item.speedMbps)}` : ''}
                           </span>
                           {item.downloadUrl && (
@@ -753,9 +866,10 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                     className="px-4 md:px-6 py-4 border-b border-[rgba(20,20,19,0.2)]"
                   >
                     <div className="flex items-center justify-between gap-4 mb-2 font-mono text-[11px] tabular">
-                      <div className="flex items-center gap-2.5 text-[#6b6b66]">
+                      <div className="flex items-center gap-2 text-[#6b6b66]">
                         <span>{formatTimestamp(note.createdAt)}</span>
                         <span>·</span>
+                        <DeviceIcon device={note.device} />
                         <span className="text-[#141413]">{note.sender}</span>
                         {note.pinned && (
                           <>

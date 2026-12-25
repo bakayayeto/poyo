@@ -34,6 +34,19 @@ export async function generateEphemeralKey(): Promise<CryptoKey> {
   );
 }
 
+export async function deriveRoomKey(roomId: string): Promise<CryptoKey | null> {
+  if (!isCryptoSupported()) return null;
+  const seed = new TextEncoder().encode(`poyo-room-e2e-v1::${roomId.trim().toUpperCase()}`);
+  const digest = await crypto.subtle.digest('SHA-256', seed);
+  return crypto.subtle.importKey(
+    'raw',
+    digest,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
 export async function exportKeyBase64(key: CryptoKey): Promise<string> {
   const raw = await crypto.subtle.exportKey('raw', key);
   return bytesToBase64(new Uint8Array(raw));

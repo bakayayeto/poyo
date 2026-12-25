@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
+import { usePwaInstall } from '../hooks/usePwaInstall';
 import { buildRoomUrl, generateRoomCode, normalizeRoomCode } from '../utils/format';
 
 interface LandingGateProps {
@@ -10,6 +11,9 @@ interface LandingGateProps {
 export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) {
   const [roomCode, setRoomCode] = useState<string>(initialRoomCode);
   const [showQr, setShowQr] = useState<boolean>(false);
+  const [showInstallHelp, setShowInstallHelp] = useState<boolean>(false);
+
+  const { canPromptNative, isStandalone, isIos, triggerInstall } = usePwaInstall();
 
   const normalized = normalizeRoomCode(roomCode);
   const canEnter = normalized.length >= 2;
@@ -23,6 +27,17 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
 
   const handleRegenerate = () => {
     setRoomCode(generateRoomCode());
+  };
+
+  const handleInstallClick = async () => {
+    if (canPromptNative) {
+      const outcome = await triggerInstall();
+      if (outcome !== 'manual') {
+        setShowInstallHelp(false);
+        return;
+      }
+    }
+    setShowInstallHelp((prev) => !prev);
   };
 
   return (
@@ -107,11 +122,39 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
         </form>
       </main>
 
+      {/* Inline install guide when native prompt is unavailable (e.g. iOS Safari) */}
+      {showInstallHelp && !isStandalone && (
+        <div className="border-t border-[rgba(20,20,19,0.2)] px-6 py-3 md:px-10 flex items-center justify-between gap-4 font-mono text-[11px] text-[#141413]">
+          <span>
+            {isIos
+              ? 'iphone / ipad: tap share → add to home screen to install poyo.'
+              : 'install on mobile or desktop: open browser menu (⋮) → install app / add to home screen.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowInstallHelp(false)}
+            className="text-[#6b6b66] hover:text-[#141413] cursor-pointer shrink-0"
+            aria-label="Close install instructions"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       {/* Subtle footer hairline */}
-      <footer className="border-t border-[#141413] px-6 py-4 md:px-10">
+      <footer className="border-t border-[#141413] px-6 py-4 md:px-10 flex flex-wrap items-center justify-between gap-3">
         <p className="font-mono text-[11px] text-[#6b6b66] tracking-tight">
           webrtc encrypted · direct peer-to-peer · no cloud storage
         </p>
+        {!isStandalone && (
+          <button
+            type="button"
+            onClick={() => void handleInstallClick()}
+            className="font-mono text-[11px] text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer"
+          >
+            install app ↓
+          </button>
+        )}
       </footer>
     </div>
   );

@@ -1,3 +1,5 @@
+import type { DeviceType } from '../types';
+
 const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 const DIGITS = '23456789';
 
@@ -18,6 +20,37 @@ export function generateId(): string {
     return crypto.randomUUID();
   }
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function detectDeviceType(): DeviceType {
+  if (typeof navigator === 'undefined') return 'desktop';
+
+  const nav = navigator as Navigator & {
+    userAgentData?: { mobile?: boolean };
+  };
+  if (typeof nav.userAgentData?.mobile === 'boolean') {
+    return nav.userAgentData.mobile ? 'mobile' : 'desktop';
+  }
+
+  const ua = navigator.userAgent || '';
+  if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua)) {
+    return 'mobile';
+  }
+
+  // iPadOS 13+ reports Macintosh UA with touch points
+  if (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) {
+    return 'mobile';
+  }
+
+  if (
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(pointer: coarse)').matches &&
+    window.innerWidth <= 900
+  ) {
+    return 'mobile';
+  }
+
+  return 'desktop';
 }
 
 export function formatIndex(index: number): string {

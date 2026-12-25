@@ -2,7 +2,18 @@ import { useState, type FormEvent } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { useAppUpdate } from '../hooks/useAppUpdate';
 import { usePwaInstall } from '../hooks/usePwaInstall';
-import { buildRoomUrl, generateRoomCode, normalizeRoomCode } from '../utils/format';
+import {
+  buildRoomUrl,
+  formatIndex,
+  formatTimestamp,
+  generateRoomCode,
+  normalizeRoomCode,
+} from '../utils/format';
+import {
+  deleteSavedRoom,
+  loadSavedRooms,
+  type SavedRoomSummary,
+} from '../utils/storage';
 import { InstallModal } from './InstallModal';
 
 interface LandingGateProps {
@@ -14,6 +25,7 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
   const [roomCode, setRoomCode] = useState<string>(initialRoomCode);
   const [showQr, setShowQr] = useState<boolean>(false);
   const [installOpen, setInstallOpen] = useState<boolean>(false);
+  const [savedRooms, setSavedRooms] = useState<SavedRoomSummary[]>(() => loadSavedRooms());
 
   const { isStandalone } = usePwaInstall();
   const { isRefreshing, refreshApp } = useAppUpdate(false);
@@ -32,6 +44,11 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
     setRoomCode(generateRoomCode());
   };
 
+  const handleDeleteRoom = async (code: string) => {
+    await deleteSavedRoom(code);
+    setSavedRooms(loadSavedRooms());
+  };
+
   return (
     <div className="min-h-dvh flex flex-col bg-[#fcfcfb] text-[#141413]">
       {/* Top monograph header band */}
@@ -43,7 +60,7 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
       </header>
 
       {/* Center architectural pairing block */}
-      <main className="flex-1 flex items-center justify-center px-6 py-12 md:px-10">
+      <main className="flex-1 flex flex-col items-center justify-center px-6 py-12 md:px-10">
         <form onSubmit={handleSubmit} className="w-full max-w-md">
           <div className="flex items-baseline justify-between mb-3">
             <label
@@ -112,12 +129,69 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
             </button>
           </div>
         </form>
+
+        {/* Saved Conversations Archive */}
+        {savedRooms.length > 0 && (
+          <section className="w-full max-w-md mt-12">
+            <div className="flex items-baseline justify-between pb-2 border-b border-[#141413]">
+              <h2 className="font-mono text-xs text-[#6b6b66] uppercase tracking-wider">
+                saved rooms
+              </h2>
+              <span className="font-mono text-[11px] tabular text-[#6b6b66]">
+                {formatIndex(savedRooms.length)}
+              </span>
+            </div>
+
+            <ul>
+              {savedRooms.map((room) => (
+                <li
+                  key={room.roomCode}
+                  className="border-b border-[rgba(20,20,19,0.2)] flex items-center justify-between gap-3 py-3"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onEnterRoom(room.roomCode)}
+                    className="flex-1 min-w-0 text-left group cursor-pointer"
+                  >
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="font-mono text-sm tabular tracking-wider text-[#141413] group-hover:underline underline-offset-4">
+                        {room.roomCode}
+                      </span>
+                      <span className="font-mono text-[11px] tabular text-[#6b6b66] shrink-0">
+                        {room.noteCount > 0 ? `${room.noteCount}n` : ''}
+                        {room.noteCount > 0 && room.fileCount > 0 ? ' · ' : ''}
+                        {room.fileCount > 0 ? `${room.fileCount}f` : ''}
+                        {' · '}
+                        {formatTimestamp(room.lastActiveAt)}
+                      </span>
+                    </div>
+                    {room.lastPreview && (
+                      <p className="mt-1 text-xs text-[#6b6b66] truncate">
+                        {room.lastPreview}
+                      </p>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteRoom(room.roomCode)}
+                    title={`Delete saved room ${room.roomCode}`}
+                    aria-label={`Delete saved room ${room.roomCode}`}
+                    className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] cursor-pointer px-1.5 py-1 shrink-0"
+                  >
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
       </main>
 
       {/* Subtle footer hairline */}
       <footer className="border-t border-[#141413] px-6 py-4 md:px-10 flex flex-wrap items-center justify-between gap-3">
         <p className="font-mono text-[11px] text-[#6b6b66] tracking-tight">
-          webrtc encrypted · direct peer-to-peer · no cloud storage
+          webrtc encrypted · saved locally on device · no cloud storage
         </p>
         <div className="flex items-center gap-4">
           <button

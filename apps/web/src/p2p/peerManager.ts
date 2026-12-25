@@ -34,7 +34,12 @@ export interface PeerManagerCallbacks {
   onNotesMessage: (message: NotesAppMessage) => void;
   onIncomingFileStart: (meta: FileMetaPayload) => void;
   onIncomingFileProgress: (progress: TransferProgress) => void;
-  onIncomingFileComplete: (meta: FileMetaPayload, downloadUrl: string, speedMbps: number) => void;
+  onIncomingFileComplete: (
+    meta: FileMetaPayload,
+    downloadUrl: string,
+    speedMbps: number,
+    blob: Blob
+  ) => void;
   onIncomingFileError: (id: string, message: string) => void;
   onOutgoingFileProgress: (progress: TransferProgress) => void;
   onOutgoingFileComplete: (id: string) => void;
@@ -166,8 +171,8 @@ export class PeerManager {
       {
         onStart: (meta) => this.callbacks.onIncomingFileStart(meta),
         onProgress: (progress) => this.callbacks.onIncomingFileProgress(progress),
-        onComplete: (meta, downloadUrl, speedMbps) =>
-          this.callbacks.onIncomingFileComplete(meta, downloadUrl, speedMbps),
+        onComplete: (meta, downloadUrl, speedMbps, blob) =>
+          this.callbacks.onIncomingFileComplete(meta, downloadUrl, speedMbps, blob),
         onError: (id, message) => this.callbacks.onIncomingFileError(id, message),
       }
     );

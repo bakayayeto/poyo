@@ -130,7 +130,7 @@ interface IncomingState {
 export interface FileReceiverCallbacks {
   onStart: (meta: FileMetaPayload) => void;
   onProgress: (progress: TransferProgress) => void;
-  onComplete: (meta: FileMetaPayload, downloadUrl: string, speedMbps: number) => void;
+  onComplete: (meta: FileMetaPayload, downloadUrl: string, speedMbps: number, blob: Blob) => void;
   onError: (id: string, message: string) => void;
 }
 
@@ -161,7 +161,7 @@ export class FileReceiver {
       if (meta.size === 0) {
         const blob = new Blob([], { type: meta.mimeType || 'application/octet-stream' });
         const url = URL.createObjectURL(blob);
-        this.callbacks.onComplete(meta, url, 0);
+        this.callbacks.onComplete(meta, url, 0, blob);
         return;
       }
 
@@ -209,7 +209,7 @@ export class FileReceiver {
           current.chunks.length = 0;
           const url = URL.createObjectURL(blob);
           this.active = this.pending.shift() ?? null;
-          this.callbacks.onComplete(current.meta, url, speedMbps);
+          this.callbacks.onComplete(current.meta, url, speedMbps, blob);
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to decode file chunk';

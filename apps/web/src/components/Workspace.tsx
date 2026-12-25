@@ -29,6 +29,13 @@ import {
   formatTimestamp,
   generateId,
 } from '../utils/format';
+import {
+  deleteArchivedFile,
+  loadArchivedFiles,
+  notesStorageKey,
+  saveFileToArchive,
+  upsertSavedRoom,
+} from '../utils/storage';
 import { DeviceIcon } from './DeviceIcon';
 import { InstallModal } from './InstallModal';
 import { MediaPreviewModal } from './MediaPreviewModal';
@@ -42,13 +49,9 @@ type MobileTab = 'beam' | 'notes';
 
 const URL_REGEX = /(https?:\/\/[^\s<>"']+)/g;
 
-function storageKey(roomCode: string): string {
-  return `poyo:notes:${roomCode.toUpperCase()}`;
-}
-
 function loadCachedNotes(roomCode: string): NoteItem[] {
   try {
-    const raw = localStorage.getItem(storageKey(roomCode));
+    const raw = localStorage.getItem(notesStorageKey(roomCode));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
@@ -160,11 +163,56 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(storageKey(roomCode), JSON.stringify(notes));
+      localStorage.setItem(notesStorageKey(roomCode), JSON.stringify(notes));
     } catch {
       // Ignore storage quota errors
     }
   }, [roomCode, notes]);
+
+  // Restore archived files from IndexedDB when re-opening a saved room
+  useEffect(() => {
+    let cancelled = false;
+    void loadArchivedFiles(roomCode).then(({ items, urls }) => {
+      if (cancelled) {
+        for (const u of urls) URL.revokeObjectURL(u);
+        return;
+      }
+      if (items.length === 0) return;
+      objectUrlsRef.current.push(...urls);
+      setTransfers((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const restored = items.filter((it) => !existingIds.has(it.id));
+        const merged = [...restored, ...prev].map((t, i) => ({ ...t, index: i + 1 }));
+        transferCounterRef.current = merged.length;
+        return merged;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [roomCode]);
+
+  // Keep this room saved in the local Saved Rooms index whenever notes or files exist
+  useEffect(() => {
+    if (notes.length === 0 && transfers.length === 0) return;
+
+    const latestNote = notes[0];
+    const latestFile = transfers[transfers.length - 1];
+    const lastPreview = latestNote
+      ? latestNote.text.replace(/\s+/g, ' ').slice(0, 72)
+      : latestFile
+        ? latestFile.name
+        : '';
+
+    upsertSavedRoom({
+      roomCode,
+      lastActiveAt: Date.now(),
+      noteCount: notes.length,
+      fileCount: transfers.length,
+      lastPreview,
+    });
+  }, [roomCode, notes, transfers]);
 
   const handleNotesAppMessage = useCallback((msg: NotesAppMessage) => {
     switch (msg.type) {
@@ -247,8 +295,19 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
           )
         );
       },
-      onIncomingFileComplete: (meta, downloadUrl, speedMbps) => {
+      onIncomingFileComplete: (meta, downloadUrl, speedMbps, blob) => {
         objectUrlsRef.current.push(downloadUrl);
+        void saveFileToArchive({
+          id: meta.id,
+          roomCode,
+          index: transferCounterRef.current,
+          name: meta.name,
+          size: meta.size,
+          mimeType: meta.mimeType,
+          direction: 'in',
+          device: meta.device,
+          blob,
+        });
         setTransfers((prev) =>
           prev.map((item) =>
             item.id === meta.id
@@ -361,13 +420,25 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
 
       for (const file of files) {
         transferCounterRef.current += 1;
+        const idx = transferCounterRef.current;
         const id = generateId();
         const localUrl = URL.createObjectURL(file);
         objectUrlsRef.current.push(localUrl);
+        void saveFileToArchive({
+          id,
+          roomCode,
+          index: idx,
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || 'application/octet-stream',
+          direction: 'out',
+          device: localDevice,
+          blob: file,
+        });
         queuedItems.push({ id, file });
         uiItems.push({
           id,
-          index: transferCounterRef.current,
+          index: idx,
           name: file.name,
           size: file.size,
           mimeType: file.type || 'application/octet-stream',
@@ -384,8 +455,13 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
       setTransfers((prev) => [...prev, ...uiItems]);
       peerRef.current?.enqueueFiles(queuedItems);
     },
-    [localDevice]
+    [localDevice, roomCode]
   );
+
+  const handleRemoveTransfer = (id: string) => {
+    setTransfers((prev) => prev.filter((item) => item.id !== id));
+    void deleteArchivedFile(id);
+  };
 
   const handleDragEnter = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
@@ -801,6 +877,14 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
                                 download
                               </a>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveTransfer(item.id)}
+                              aria-label="Remove file from room archive"
+                              className="text-[#6b6b66] hover:text-[#141413] cursor-pointer px-0.5"
+                            >
+                              ×
+                            </button>
                           </div>
                         </div>
                       )}

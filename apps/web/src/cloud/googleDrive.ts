@@ -107,8 +107,11 @@ export function subscribeDriveAuth(listener: () => void): () => void {
   return () => authListeners.delete(listener);
 }
 
+const DEFAULT_GOOGLE_CLIENT_ID =
+  '1048422938458-6pivt184tb1jae08fl16qk8dufpdg434.apps.googleusercontent.com';
+
 export function getBakedGoogleClientId(): string {
-  return import.meta.env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
+  return import.meta.env.VITE_GOOGLE_CLIENT_ID?.trim() || DEFAULT_GOOGLE_CLIENT_ID;
 }
 
 export function getGoogleClientId(): string {

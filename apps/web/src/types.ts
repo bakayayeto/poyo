@@ -1,6 +1,6 @@
 export type PeerStatus = 'waiting' | 'connecting' | 'connected';
 
-export type SignalingMode = 'ws' | 'local';
+export type SignalingMode = 'ws' | 'relay' | 'local';
 
 export type TransferDirection = 'out' | 'in';
 
@@ -57,6 +57,7 @@ export type NotesWireMessage =
 
 export interface SignalingMessage {
   type: 'join' | 'joined' | 'peer-joined' | 'peer-left' | 'offer' | 'answer' | 'ice-candidate' | 'leave';
+  msgId?: string;
   roomId: string;
   peerId?: string;
   targetId?: string;

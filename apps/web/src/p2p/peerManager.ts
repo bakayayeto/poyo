@@ -47,9 +47,9 @@ function buildIceServers(): RTCIceServer[] {
     { urls: 'stun:stun1.l.google.com:19302' },
   ];
 
-  const turnUrl = (import.meta.env.VITE_TURN_URL as string | undefined)?.trim();
-  const turnUsername = (import.meta.env.VITE_TURN_USERNAME as string | undefined)?.trim();
-  const turnCredential = (import.meta.env.VITE_TURN_CREDENTIAL as string | undefined)?.trim();
+  const turnUrl = import.meta.env.VITE_TURN_URL?.trim();
+  const turnUsername = import.meta.env.VITE_TURN_USERNAME?.trim();
+  const turnCredential = import.meta.env.VITE_TURN_CREDENTIAL?.trim();
 
   if (turnUrl) {
     const turnServer: RTCIceServer = { urls: turnUrl };
@@ -61,15 +61,40 @@ function buildIceServers(): RTCIceServer[] {
   return servers;
 }
 
+function hashTopic(roomId: string): string {
+  // Deterministic 64-bit FNV-1a pair for collision-resistant, opaque topic name
+  const seed = `poyo-rtc-v1::${roomId.trim().toUpperCase()}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < seed.length; i++) {
+    const ch = seed.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const part1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const part2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `poyo-sig-${part1}${part2}`;
+}
+
+function isLocalhostOrigin(): boolean {
+  const host = window.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
 export class PeerManager {
   private readonly roomId: string;
   private readonly peerId: string;
+  private readonly relayTopic: string;
   private readonly callbacks: PeerManagerCallbacks;
 
   private ws: WebSocket | null = null;
   private wsConnectTimer: number | null = null;
+  private relayWs: WebSocket | null = null;
   private broadcastChannel: BroadcastChannel | null = null;
   private signalingMode: SignalingMode = 'ws';
+  private seenMsgIds = new Set<string>();
 
   private pc: RTCPeerConnection | null = null;
   private filesChannel: RTCDataChannel | null = null;
@@ -91,6 +116,7 @@ export class PeerManager {
   constructor(roomId: string, callbacks: PeerManagerCallbacks) {
     this.roomId = roomId.trim().toUpperCase();
     this.peerId = generateId();
+    this.relayTopic = hashTopic(this.roomId);
     this.callbacks = callbacks;
 
     this.fileReceiver = new FileReceiver(
@@ -108,7 +134,21 @@ export class PeerManager {
   connect(): void {
     this.destroyed = false;
     this.callbacks.onStatusChange('waiting');
-    this.initWebSocketSignaling();
+
+    const configuredUrl = import.meta.env.VITE_SIGNALING_URL?.trim();
+    if (configuredUrl) {
+      this.initCustomWebSocketSignaling(configuredUrl);
+      return;
+    }
+
+    if (isLocalhostOrigin()) {
+      this.initCustomWebSocketSignaling('ws://localhost:8080');
+      return;
+    }
+
+    // Hosted HTTPS site without a dedicated signaling server:
+    // pair across devices via public WSS relay + BroadcastChannel for instant local tabs.
+    this.activateRelayAndLocalFallback();
   }
 
   disconnect(): void {
@@ -134,6 +174,20 @@ export class PeerManager {
       this.ws = null;
     }
 
+    if (this.relayWs) {
+      this.relayWs.onopen = null;
+      this.relayWs.onmessage = null;
+      this.relayWs.onerror = null;
+      this.relayWs.onclose = null;
+      if (
+        this.relayWs.readyState === WebSocket.OPEN ||
+        this.relayWs.readyState === WebSocket.CONNECTING
+      ) {
+        this.relayWs.close();
+      }
+      this.relayWs = null;
+    }
+
     if (this.broadcastChannel) {
       this.broadcastChannel.onmessage = null;
       this.broadcastChannel.close();
@@ -142,6 +196,7 @@ export class PeerManager {
 
     this.outgoingQueue = [];
     this.isSendingFiles = false;
+    this.seenMsgIds.clear();
     this.fileReceiver.reset();
   }
 
@@ -169,11 +224,7 @@ export class PeerManager {
     this.notesChannel.send(JSON.stringify(message));
   }
 
-  private initWebSocketSignaling(): void {
-    const signalingUrl =
-      (import.meta.env.VITE_SIGNALING_URL as string | undefined)?.trim() ||
-      'ws://localhost:8080';
-
+  private initCustomWebSocketSignaling(signalingUrl: string): void {
     try {
       const ws = new WebSocket(signalingUrl);
       this.ws = ws;
@@ -182,7 +233,7 @@ export class PeerManager {
       this.wsConnectTimer = window.setTimeout(() => {
         if (!opened && !this.destroyed) {
           ws.close();
-          this.activateLocalFallback();
+          this.activateRelayAndLocalFallback();
         }
       }, 1500);
 
@@ -213,7 +264,7 @@ export class PeerManager {
 
       ws.onerror = () => {
         if (!opened && !this.destroyed) {
-          this.activateLocalFallback();
+          this.activateRelayAndLocalFallback();
         }
       };
 
@@ -223,48 +274,114 @@ export class PeerManager {
           this.wsConnectTimer = null;
         }
         if (!this.destroyed && !opened) {
-          this.activateLocalFallback();
+          this.activateRelayAndLocalFallback();
         }
       };
     } catch {
-      this.activateLocalFallback();
+      this.activateRelayAndLocalFallback();
     }
   }
 
-  private activateLocalFallback(): void {
-    if (this.destroyed || this.broadcastChannel) return;
+  private activateRelayAndLocalFallback(): void {
+    if (this.destroyed) return;
 
-    this.signalingMode = 'local';
-    this.callbacks.onSignalingModeChange('local');
+    if (!this.broadcastChannel && typeof BroadcastChannel !== 'undefined') {
+      const channel = new BroadcastChannel(`poyo-${this.roomId}`);
+      this.broadcastChannel = channel;
 
-    if (typeof BroadcastChannel === 'undefined') return;
+      channel.onmessage = (event: MessageEvent<SignalingMessage>) => {
+        const msg = event.data;
+        if (!msg || msg.peerId === this.peerId) return;
+        if (msg.targetId && msg.targetId !== this.peerId) return;
+        void this.handleSignalingMessage(msg);
+      };
 
-    const channel = new BroadcastChannel(`poyo-${this.roomId}`);
-    this.broadcastChannel = channel;
+      this.signalingMode = 'local';
+      this.callbacks.onSignalingModeChange('local');
+      this.broadcastChannel.postMessage({
+        type: 'join',
+        msgId: generateId(),
+        roomId: this.roomId,
+        peerId: this.peerId,
+      } satisfies SignalingMessage);
+    }
 
-    channel.onmessage = (event: MessageEvent<SignalingMessage>) => {
-      const msg = event.data;
-      if (!msg || msg.peerId === this.peerId) return;
-      if (msg.targetId && msg.targetId !== this.peerId) return;
-      void this.handleSignalingMessage(msg);
-    };
+    if (this.relayWs) return;
 
-    this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
+    try {
+      const relay = new WebSocket(`wss://ntfy.sh/${this.relayTopic}/ws`);
+      this.relayWs = relay;
+
+      relay.onmessage = (event) => {
+        if (typeof event.data !== 'string') return;
+        try {
+          const envelope = JSON.parse(event.data) as { event?: string; message?: string };
+          if (envelope.event === 'open') {
+            if (this.destroyed) return;
+            this.signalingMode = 'relay';
+            this.callbacks.onSignalingModeChange('relay');
+            this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
+            return;
+          }
+          if (envelope.event === 'message' && typeof envelope.message === 'string') {
+            const msg = JSON.parse(envelope.message) as SignalingMessage;
+            if (!msg || msg.peerId === this.peerId) return;
+            if (msg.targetId && msg.targetId !== this.peerId) return;
+            void this.handleSignalingMessage(msg);
+          }
+        } catch {
+          // Ignore non-JSON relay frames
+        }
+      };
+
+      relay.onerror = () => {
+        if (!this.destroyed && this.signalingMode !== 'local') {
+          this.signalingMode = 'local';
+          this.callbacks.onSignalingModeChange('local');
+        }
+      };
+    } catch {
+      this.signalingMode = 'local';
+      this.callbacks.onSignalingModeChange('local');
+    }
   }
 
   private sendSignal(message: SignalingMessage): void {
+    const withId: SignalingMessage = message.msgId
+      ? message
+      : { ...message, msgId: generateId() };
+
     if (this.signalingMode === 'ws' && this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(message));
+      this.ws.send(JSON.stringify(withId));
       return;
     }
 
     if (this.broadcastChannel) {
-      this.broadcastChannel.postMessage(message);
+      this.broadcastChannel.postMessage(withId);
+    }
+
+    if (this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
+      void fetch(`https://ntfy.sh/${this.relayTopic}`, {
+        method: 'POST',
+        body: JSON.stringify(withId),
+        keepalive: withId.type === 'leave',
+      }).catch(() => {
+        // Relay post failed; local BroadcastChannel remains active
+      });
     }
   }
 
   private async handleSignalingMessage(msg: SignalingMessage): Promise<void> {
     if (this.destroyed) return;
+
+    if (msg.msgId) {
+      if (this.seenMsgIds.has(msg.msgId)) return;
+      this.seenMsgIds.add(msg.msgId);
+      if (this.seenMsgIds.size > 200) {
+        const first = this.seenMsgIds.values().next().value;
+        if (first) this.seenMsgIds.delete(first);
+      }
+    }
 
     switch (msg.type) {
       case 'joined': {
@@ -276,7 +393,7 @@ export class PeerManager {
       }
 
       case 'join': {
-        // Received via BroadcastChannel fallback from another tab
+        // Received via BroadcastChannel or public WSS relay from another peer
         if (!msg.peerId || msg.peerId === this.peerId) return;
         this.sendSignal({
           type: 'peer-joined',

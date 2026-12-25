@@ -490,9 +490,11 @@ export function Workspace({ roomCode, onLeave }: WorkspaceProps) {
             <span
               className="font-mono text-xs tabular text-[#6b6b66] flex items-center gap-1.5"
               title={
-                signalingMode === 'local'
-                  ? 'Local BroadcastChannel fallback active'
-                  : 'Connected to signaling server'
+                signalingMode === 'relay'
+                  ? 'Zero-server WSS signaling relay active'
+                  : signalingMode === 'local'
+                    ? 'Local BroadcastChannel fallback active'
+                    : 'Connected to signaling server'
               }
             >
               <span className="leading-none">□</span>

@@ -27,6 +27,7 @@ import {
   promptDiskWritable,
   saveBlobToDiskWithPicker,
 } from '../p2p/fileTransfer';
+import { friendsPresence, type FriendPresenceState } from '../p2p/friendsManager';
 import { PeerManager } from '../p2p/peerManager';
 import type {
   ConnectionTransport,
@@ -47,6 +48,13 @@ import {
   generateId,
 } from '../utils/format';
 import {
+  extractAndroidMotionVideo,
+  getFileStem,
+  isMotionClipName,
+  isStillImageName,
+} from '../utils/livePhoto';
+import { clearOutbox, enqueueOutbox, loadOutbox } from '../utils/outbox';
+import {
   deleteArchivedFile,
   loadArchivedFiles,
   loadRoomTitle,
@@ -59,7 +67,10 @@ import { AmbientToggle } from './AmbientToggle';
 import { ArchitecturalField } from './ArchitecturalField';
 import { DeviceIcon } from './DeviceIcon';
 import { DriveModal } from './DriveModal';
+import { FriendsModal } from './FriendsModal';
 import { InstallModal } from './InstallModal';
+import { LiveCameraModal } from './LiveCameraModal';
+import { LivePhotoPreview } from './LivePhotoPreview';
 import { MediaPreviewModal, type PreviewEntry } from './MediaPreviewModal';
 import { hasChecklist, hasLinks, NoteBody, toggleChecklistInText } from './NoteBody';
 import { RoomQrModal } from './RoomQrModal';
@@ -68,6 +79,7 @@ import { RoomVaultDrawer } from './RoomVaultDrawer';
 interface WorkspaceProps {
   roomCode: string;
   initialSharedText?: string;
+  onSwitchRoom?: (roomCode: string, title?: string) => void;
   onLeave: () => void;
 }
 
@@ -152,7 +164,12 @@ function makeScreenshotName(mimeType: string): string {
   return `screenshot-${stamp}.${ext}`;
 }
 
-export function Workspace({ roomCode, initialSharedText = '', onLeave }: WorkspaceProps) {
+export function Workspace({
+  roomCode,
+  initialSharedText = '',
+  onSwitchRoom,
+  onLeave,
+}: WorkspaceProps) {
   const localDevice = useMemo(() => detectDeviceType(), []);
   const { isStandalone } = usePwaInstall();
 
@@ -171,6 +188,16 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
   const [driveOpen, setDriveOpen] = useState<boolean>(false);
   const [qrOpen, setQrOpen] = useState<boolean>(false);
   const [vaultOpen, setVaultOpen] = useState<boolean>(false);
+  const [friendsOpen, setFriendsOpen] = useState<boolean>(false);
+  const [cameraOpen, setCameraOpen] = useState<boolean>(false);
+  const [friendPresence, setFriendPresence] = useState<Record<string, FriendPresenceState>>({});
+  const [isOffline, setIsOffline] = useState<boolean>(
+    () => typeof navigator !== 'undefined' && !navigator.onLine
+  );
+  const [queuedNoteIds, setQueuedNoteIds] = useState<Set<string>>(
+    () => new Set(loadOutbox(roomCode).map((e) => e.id))
+  );
+  const [embeddedMotionUrls, setEmbeddedMotionUrls] = useState<Record<string, string>>({});
   const [driveConnected, setDriveConnected] = useState<boolean>(() => isDriveConnected());
   const [driveHintReconnect, setDriveHintReconnect] = useState<boolean>(
     () => !isDriveConnected() && wasDriveConnectedPreviously()
@@ -222,6 +249,50 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
 
   useEffect(() => {
     return poyoSound.subscribe((s) => setSoundOn(s.sfx));
+  }, []);
+
+  useEffect(() => {
+    return friendsPresence.subscribe(setFriendPresence);
+  }, []);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOffline(false);
+      peerRef.current?.retryConnection();
+    };
+    const handleOffline = () => setIsOffline(true);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  // Flush offline outbox automatically as soon as peer connects or signal returns
+  useEffect(() => {
+    if (isOffline || peerStatus !== 'connected') return;
+    const manager = peerRef.current;
+    if (!manager) return;
+    const pending = loadOutbox(roomCode);
+    if (pending.length === 0) return;
+
+    void (async () => {
+      for (const entry of pending) {
+        await manager.sendNotesAppMessage(entry.message);
+      }
+      clearOutbox(roomCode);
+      setQueuedNoteIds(new Set());
+    })();
+  }, [isOffline, peerStatus, roomCode]);
+
+  const inspectMotionPhoto = useCallback((id: string, blob: Blob) => {
+    void extractAndroidMotionVideo(blob).then((mp4Blob) => {
+      if (!mp4Blob) return;
+      const motionUrl = URL.createObjectURL(mp4Blob);
+      objectUrlsRef.current.push(motionUrl);
+      setEmbeddedMotionUrls((prev) => ({ ...prev, [id]: motionUrl }));
+    });
   }, []);
 
   useEffect(() => {
@@ -648,6 +719,7 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
         }
         if (blob) {
           fileBlobsRef.current.set(meta.id, blob);
+          inspectMotionPhoto(meta.id, blob);
           void saveFileToArchive({
             id: meta.id,
             roomCode,
@@ -792,6 +864,7 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
         const localUrl = URL.createObjectURL(file);
         objectUrlsRef.current.push(localUrl);
         fileBlobsRef.current.set(id, file);
+        inspectMotionPhoto(id, file);
         void saveFileToArchive({
           id,
           roomCode,
@@ -974,7 +1047,12 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
 
     setNotes((prev) => [{ ...record, sender: 'you' }, ...prev]);
     setDraft('');
-    void peerRef.current?.sendNotesAppMessage({ type: 'note-add', note: record });
+    const msg: NotesAppMessage = { type: 'note-add', note: record };
+    if (isOffline || peerStatus !== 'connected') {
+      enqueueOutbox(roomCode, { id: record.id, message: msg, queuedAt: Date.now() });
+      setQueuedNoteIds((prev) => new Set(prev).add(record.id));
+    }
+    void peerRef.current?.sendNotesAppMessage(msg);
   };
 
   const handleInsertTaskLine = () => {
@@ -1125,6 +1203,28 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
   // Always newest-first so latest beamed files & screenshots appear at the top (01 at bottom)
   const newestTransfers = useMemo(() => [...transfers].reverse(), [transfers]);
 
+  // Detect paired iOS / Live Camera Live Photos (matching stem: photo.jpg + photo.mov/.webm)
+  const livePhotoPairMap = useMemo(() => {
+    const motionByStem = new Map<string, FileTransferItem>();
+    for (const item of transfers) {
+      if (item.downloadUrl && isMotionClipName(item.mimeType, item.name)) {
+        motionByStem.set(getFileStem(item.name), item);
+      }
+    }
+    const pairedMotionForStill = new Map<string, FileTransferItem>();
+    for (const item of transfers) {
+      if (item.downloadUrl && isStillImageName(item.mimeType, item.name)) {
+        const companion = motionByStem.get(getFileStem(item.name));
+        if (companion && companion.id !== item.id) {
+          pairedMotionForStill.set(item.id, companion);
+        }
+      }
+    }
+    return pairedMotionForStill;
+  }, [transfers]);
+
+  const onlineFriendsCount = Object.values(friendPresence).filter((p) => p.online).length;
+
   const previewEntries = useMemo<PreviewEntry[]>(() => {
     const out: PreviewEntry[] = [];
     for (const item of newestTransfers) {
@@ -1248,6 +1348,19 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
           </div>
           <button
             type="button"
+            onClick={() => setFriendsOpen(true)}
+            className="hidden sm:inline-flex items-center gap-1 font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+            title="Friends & live mobile/desktop online status"
+          >
+            {onlineFriendsCount > 0 && (
+              <span className="text-[#d9381e] leading-none" aria-hidden="true">■</span>
+            )}
+            <span>
+              {onlineFriendsCount > 0 ? `friends (${onlineFriendsCount})` : 'friends'}
+            </span>
+          </button>
+          <button
+            type="button"
             onClick={() => setDriveOpen(true)}
             className="font-mono text-xs text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
             title="Google Drive cloud backup"
@@ -1300,6 +1413,22 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
           </button>
         </div>
       </header>
+
+      {/* Offline Outbox Banner */}
+      {isOffline && (
+        <div className="relative z-10 shrink-0 border-b border-[#141413] bg-[#fcfcfb] px-4 md:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[#141413]">
+          <span>
+            □ offline · notes &amp; files queue locally and auto-send on signal
+          </span>
+          <button
+            type="button"
+            onClick={() => setQrOpen(true)}
+            className="underline underline-offset-4 cursor-pointer"
+          >
+            offline hotspot qr →
+          </button>
+        </div>
+      )}
 
       {/* Mobile Tab Bar */}
       <nav
@@ -1375,6 +1504,14 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
                   {diskStreamMode ? 'disk stream: on' : 'disk stream'}
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setCameraOpen(true)}
+                title="Capture a photo or 2.5s Live Photo directly"
+                className="text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+              >
+                live cam
+              </button>
               {voice.isSupported &&
                 (voice.isRecording ? (
                   <div className="flex items-center gap-2.5">
@@ -1524,23 +1661,38 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
                         </div>
                       )}
 
-                      {/* Original-resolution lossless image/video/audio inline preview */}
-                      {isImage && item.downloadUrl && (
-                        <div className="mt-3">
-                          <button
-                            type="button"
-                            onClick={() => setPreviewFileId(item.id)}
-                            title="Click to inspect full-resolution preview"
-                            className="block cursor-zoom-in border border-[rgba(20,20,19,0.2)] hover:border-[#141413] bg-[#fcfcfb] focus:outline-none"
-                          >
-                            <img
-                              src={item.downloadUrl}
+                      {/* Original-resolution lossless image / Live Photo / video / audio inline preview */}
+                      {isImage && item.downloadUrl && (() => {
+                        const pairedMotion = livePhotoPairMap.get(item.id);
+                        const motionUrl =
+                          embeddedMotionUrls[item.id] ?? pairedMotion?.downloadUrl;
+                        if (motionUrl) {
+                          return (
+                            <LivePhotoPreview
+                              stillUrl={item.downloadUrl}
+                              motionUrl={motionUrl}
                               alt={item.name}
-                              className="max-h-56 w-auto max-w-full object-contain block"
+                              onOpenFullPreview={() => setPreviewFileId(item.id)}
                             />
-                          </button>
-                        </div>
-                      )}
+                          );
+                        }
+                        return (
+                          <div className="mt-3">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewFileId(item.id)}
+                              title="Click to inspect full-resolution preview"
+                              className="block cursor-zoom-in border border-[rgba(20,20,19,0.2)] hover:border-[#141413] bg-[#fcfcfb] focus:outline-none"
+                            >
+                              <img
+                                src={item.downloadUrl}
+                                alt={item.name}
+                                className="max-h-56 w-auto max-w-full object-contain block"
+                              />
+                            </button>
+                          </div>
+                        );
+                      })()}
 
                       {isVideo && item.downloadUrl && (
                         <div className="mt-3">
@@ -1856,6 +2008,11 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
                           <span>·</span>
                           <DeviceIcon device={note.device} />
                           <span className="text-[#141413]">{note.sender}</span>
+                          {queuedNoteIds.has(note.id) && (
+                            <span title="Saved in offline outbox — will auto-send when peer/signal returns">
+                              · queued
+                            </span>
+                          )}
                           {note.updatedAt && <span>· edited</span>}
                           {note.pinned && (
                             <>
@@ -1974,6 +2131,33 @@ export function Workspace({ roomCode, initialSharedText = '', onLeave }: Workspa
         roomCode={roomCode}
         roomTitle={roomTitle || undefined}
         onClose={() => setQrOpen(false)}
+        onCreateOfflineOffer={() =>
+          peerRef.current
+            ? peerRef.current.createOfflineOffer()
+            : Promise.reject(new Error('Peer manager not ready'))
+        }
+        onAcceptOfflineOffer={(code) =>
+          peerRef.current
+            ? peerRef.current.acceptOfflineOffer(code)
+            : Promise.reject(new Error('Peer manager not ready'))
+        }
+        onAcceptOfflineAnswer={(code) =>
+          peerRef.current
+            ? peerRef.current.acceptOfflineAnswer(code)
+            : Promise.reject(new Error('Peer manager not ready'))
+        }
+      />
+      <FriendsModal
+        open={friendsOpen}
+        onClose={() => setFriendsOpen(false)}
+        onOpenFriendRoom={(code, name) => {
+          if (onSwitchRoom) onSwitchRoom(code, name);
+        }}
+      />
+      <LiveCameraModal
+        open={cameraOpen}
+        onClose={() => setCameraOpen(false)}
+        onCaptureFiles={(files) => queueFiles(files)}
       />
       <RoomVaultDrawer
         open={vaultOpen}

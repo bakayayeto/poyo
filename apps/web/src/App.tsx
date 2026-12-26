@@ -7,8 +7,9 @@ import {
 import { LandingGate } from './components/LandingGate';
 import { WidgetView } from './components/WidgetView';
 import { Workspace } from './components/Workspace';
+import { addFriend, friendsPresence } from './p2p/friendsManager';
 import { generateRoomCode, normalizeRoomCode } from './utils/format';
-import { loadSavedRooms } from './utils/storage';
+import { loadSavedRooms, saveRoomTitle } from './utils/storage';
 
 interface LaunchIntent {
   room: string | null;
@@ -18,6 +19,17 @@ interface LaunchIntent {
 
 function parseLaunchIntent(): LaunchIntent {
   const params = new URLSearchParams(window.location.search);
+  const addFriendId = params.get('add_friend')?.trim();
+  const addFriendName = params.get('friend_name')?.trim();
+
+  if (addFriendId) {
+    const added = addFriend(addFriendId, addFriendName);
+    if (added) {
+      saveRoomTitle(added.roomCode, added.name);
+      return { room: added.roomCode, widget: false, sharedDraft: '' };
+    }
+  }
+
   const rawRoom = params.get('room');
   const normalizedRoom = rawRoom ? normalizeRoomCode(rawRoom) : '';
   const action = params.get('action');
@@ -55,6 +67,8 @@ function updateUrlRoom(roomCode: string | null): void {
   const url = new URL(window.location.href);
   url.searchParams.delete('widget');
   url.searchParams.delete('action');
+  url.searchParams.delete('add_friend');
+  url.searchParams.delete('friend_name');
   url.searchParams.delete('shared_title');
   url.searchParams.delete('shared_text');
   url.searchParams.delete('shared_url');
@@ -74,8 +88,9 @@ export default function App() {
     () => launch.room ?? generateRoomCode()
   );
 
-  // Attempt silent Google Drive token renewal on launch if previously connected
+  // Attempt silent Google Drive token renewal & start friends presence on launch
   useEffect(() => {
+    friendsPresence.start();
     if (!isDriveConnected() && wasDriveConnectedPreviously()) {
       void silentRefreshGoogleDrive();
     }
@@ -96,6 +111,15 @@ export default function App() {
     setInitialCode(generateRoomCode());
   };
 
+  const handleSwitchRoom = (roomCode: string, title?: string) => {
+    const normalized = normalizeRoomCode(roomCode);
+    if (normalized.length < 2) return;
+    if (title) saveRoomTitle(normalized, title);
+    setWidgetMode(false);
+    updateUrlRoom(normalized);
+    setActiveRoom(normalized);
+  };
+
   if (widgetMode && activeRoom) {
     return (
       <WidgetView
@@ -108,8 +132,10 @@ export default function App() {
   if (activeRoom) {
     return (
       <Workspace
+        key={activeRoom}
         roomCode={activeRoom}
         initialSharedText={launch.sharedDraft}
+        onSwitchRoom={handleSwitchRoom}
         onLeave={handleLeave}
       />
     );

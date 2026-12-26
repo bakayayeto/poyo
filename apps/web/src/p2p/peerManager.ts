@@ -301,6 +301,60 @@ export class PeerManager {
     this.sendSignal({ type: 'join', roomId: this.roomId, peerId: this.peerId });
   }
 
+  /** Zero-Internet Hotspot Handshake Step 1: Device 1 generates a bundled-ICE Offer code */
+  async createOfflineOffer(): Promise<string> {
+    const slot = this.getOrCreatePeerSlot('offline-peer');
+    this.cleanupPeerSlot(slot, false);
+    slot.isInitiator = true;
+    this.createPeerConnectionForSlot(slot, true);
+    const pc = slot.pc;
+    if (!pc) throw new Error('Unable to create WebRTC peer connection');
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIceGathering(pc, 1500);
+
+    const desc = pc.localDescription ?? offer;
+    return btoa(JSON.stringify({ t: desc.type, s: desc.sdp }));
+  }
+
+  /** Zero-Internet Hotspot Handshake Step 2: Device 2 accepts Offer code and returns Answer code */
+  async acceptOfflineOffer(encodedOffer: string): Promise<string> {
+    const parsed = JSON.parse(atob(encodedOffer.trim())) as { t?: RTCSdpType; s?: string };
+    if (!parsed.t || !parsed.s) {
+      throw new Error('Invalid offline offer code');
+    }
+    const slot = this.getOrCreatePeerSlot('offline-peer');
+    this.cleanupPeerSlot(slot, false);
+    slot.isInitiator = false;
+    this.createPeerConnectionForSlot(slot, false);
+    const pc = slot.pc;
+    if (!pc) throw new Error('Unable to create WebRTC peer connection');
+
+    await pc.setRemoteDescription(new RTCSessionDescription({ type: parsed.t, sdp: parsed.s }));
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await waitForIceGathering(pc, 1500);
+
+    const desc = pc.localDescription ?? answer;
+    return btoa(JSON.stringify({ t: desc.type, s: desc.sdp }));
+  }
+
+  /** Zero-Internet Hotspot Handshake Step 3: Device 1 applies Answer code -> direct P2P opens */
+  async acceptOfflineAnswer(encodedAnswer: string): Promise<void> {
+    const parsed = JSON.parse(atob(encodedAnswer.trim())) as { t?: RTCSdpType; s?: string };
+    if (!parsed.t || !parsed.s) {
+      throw new Error('Invalid offline answer code');
+    }
+    const slot = this.peers.get('offline-peer');
+    if (!slot?.pc) {
+      throw new Error('Generate an offline offer on this device first');
+    }
+    await slot.pc.setRemoteDescription(
+      new RTCSessionDescription({ type: parsed.t, sdp: parsed.s })
+    );
+  }
+
   async sendNotesAppMessage(message: NotesAppMessage, targetPeerId?: string): Promise<void> {
     if (targetPeerId) {
       const slot = this.peers.get(targetPeerId);

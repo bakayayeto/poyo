@@ -9,6 +9,7 @@ import {
 } from '../cloud/googleDrive';
 import { useAppUpdate } from '../hooks/useAppUpdate';
 import { usePwaInstall } from '../hooks/usePwaInstall';
+import { friendsPresence, type FriendPresenceState } from '../p2p/friendsManager';
 import {
   buildRoomUrl,
   formatIndex,
@@ -19,12 +20,14 @@ import {
 import {
   deleteSavedRoom,
   loadSavedRooms,
+  saveRoomTitle,
   type SavedRoomSummary,
 } from '../utils/storage';
 import { AmbientToggle } from './AmbientToggle';
 import { ArchitecturalField } from './ArchitecturalField';
 import { ContactModal } from './ContactModal';
 import { DriveModal } from './DriveModal';
+import { FriendsModal } from './FriendsModal';
 import { InstallModal } from './InstallModal';
 import { PeerSignalDiagram } from './PeerSignalDiagram';
 
@@ -43,6 +46,8 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
   const [installOpen, setInstallOpen] = useState<boolean>(false);
   const [driveOpen, setDriveOpen] = useState<boolean>(false);
   const [contactOpen, setContactOpen] = useState<boolean>(false);
+  const [friendsOpen, setFriendsOpen] = useState<boolean>(false);
+  const [friendPresence, setFriendPresence] = useState<Record<string, FriendPresenceState>>({});
   const [driveConnected, setDriveConnected] = useState<boolean>(() => isDriveConnected());
   const [driveHintReconnect, setDriveHintReconnect] = useState<boolean>(
     () => !isDriveConnected() && wasDriveConnectedPreviously()
@@ -75,6 +80,10 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
       window.removeEventListener('pointerdown', resume);
       window.removeEventListener('keydown', resume);
     };
+  }, []);
+
+  useEffect(() => {
+    return friendsPresence.subscribe(setFriendPresence);
   }, []);
 
   useEffect(() => {
@@ -148,6 +157,7 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
   const normalized = normalizeRoomCode(roomCode);
   const canEnter = normalized.length >= 2;
   const shareUrl = canEnter ? buildRoomUrl(normalized) : '';
+  const onlineFriendsCount = Object.values(friendPresence).filter((p) => p.online).length;
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -197,6 +207,21 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
 
         <div className="flex items-center gap-4 md:gap-5">
           <AmbientToggle />
+          <button
+            type="button"
+            onClick={() => {
+              poyoSound.playHoverBlip();
+              setFriendsOpen(true);
+            }}
+            className="font-mono text-[11px] text-[#141413] underline underline-offset-4 hover:opacity-70 cursor-pointer inline-flex items-center gap-1"
+          >
+            {onlineFriendsCount > 0 && (
+              <span className="text-[#d9381e] leading-none" aria-hidden="true">■</span>
+            )}
+            <span>
+              {onlineFriendsCount > 0 ? `friends (${onlineFriendsCount})` : 'friends'}
+            </span>
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -472,6 +497,14 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
         onSyncNow={() => setSyncNonce((n) => n + 1)}
       />
       <ContactModal open={contactOpen} onClose={() => setContactOpen(false)} />
+      <FriendsModal
+        open={friendsOpen}
+        onClose={() => setFriendsOpen(false)}
+        onOpenFriendRoom={(code, name) => {
+          saveRoomTitle(code, name);
+          onEnterRoom(code);
+        }}
+      />
     </div>
   );
 }

@@ -41,6 +41,7 @@ class PoyoSoundEngine {
   private sfxEnabled = true;
   private lastDetentMs = 0;
   private lastHoverMs = 0;
+  private lastNotificationSoundMs = 0;
   private listeners = new Set<StateListener>();
 
   constructor() {
@@ -335,7 +336,16 @@ class PoyoSoundEngine {
     }
   }
 
+  /** Unlocks Web Audio on first user gesture (required by iOS Safari & Android Chrome) */
+  unlockAudio(): void {
+    const graph = this.ensureGraph();
+    if (graph && graph.ctx.state === 'suspended') {
+      void graph.ctx.resume().catch(() => undefined);
+    }
+  }
+
   async resumeIfNeeded(): Promise<void> {
+    this.unlockAudio();
     if (!this.ambientEnabled) return;
     const graph = this.ensureGraph();
     if (!graph) return;
@@ -507,14 +517,34 @@ class PoyoSoundEngine {
     });
   }
 
-  /** Subtle notification ping for incoming note / file / peer lock */
-  playEvent(kind: 'note' | 'file' | 'peer'): void {
-    if (!this.sfxEnabled) return;
+  /**
+   * Anti-spam notification chime for incoming/sent messages, images, and peer locks.
+   * Enforces an 8-second cooldown so rapid message or multi-file bursts never spam sound.
+   */
+  playEvent(kind: 'note' | 'file' | 'peer', bypassCooldown = false): boolean {
+    if (!this.sfxEnabled) return false;
+
+    const nowMs = performance.now();
+    const COOLDOWN_MS = 8000;
+    if (!bypassCooldown && nowMs - this.lastNotificationSoundMs < COOLDOWN_MS) {
+      return false;
+    }
+    this.lastNotificationSoundMs = nowMs;
+
     const graph = this.ensureGraph();
-    if (!graph) return;
+    if (!graph) return false;
     const { ctx, out } = graph;
     if (ctx.state === 'suspended') {
       void ctx.resume().catch(() => undefined);
+    }
+
+    // Subtle mobile haptic pulse alongside sound (respects same 8s cooldown)
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(kind === 'file' ? [25, 35, 25] : 30);
+      } catch {
+        // Ignore vibrate restrictions
+      }
     }
 
     const now = ctx.currentTime;
@@ -523,24 +553,38 @@ class PoyoSoundEngine {
         ? [440, 659.25]
         : kind === 'file'
           ? [587.33, 880]
-          : [739.99];
+          : [739.99, 987.77];
 
     notes.forEach((freq, idx) => {
-      const t = now + idx * 0.055;
+      const t = now + idx * 0.065;
       const osc = ctx.createOscillator();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(freq, t);
 
+      const overtone = ctx.createOscillator();
+      overtone.type = 'triangle';
+      overtone.frequency.setValueAtTime(freq * 2, t);
+
+      const overGain = ctx.createGain();
+      overGain.gain.setValueAtTime(0.18, t);
+
       const env = ctx.createGain();
       env.gain.setValueAtTime(0.0001, t);
-      env.gain.linearRampToValueAtTime(0.11, t + 0.006);
-      env.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+      env.gain.linearRampToValueAtTime(0.18, t + 0.008);
+      env.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
 
       osc.connect(env);
+      overtone.connect(overGain);
+      overGain.connect(env);
       env.connect(out);
+
       osc.start(t);
-      osc.stop(t + 0.15);
+      overtone.start(t);
+      osc.stop(t + 0.24);
+      overtone.stop(t + 0.24);
     });
+
+    return true;
   }
 }
 

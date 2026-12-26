@@ -55,6 +55,15 @@ import {
   isMotionClipName,
   isStillImageName,
 } from '../utils/livePhoto';
+import {
+  getOsNotificationPermission,
+  isOsNotificationEnabled,
+  isOsNotificationSupported,
+  requestOsNotificationPermission,
+  sendOsNotification,
+  setOsNotificationEnabled,
+  updateAppUnreadBadge,
+} from '../utils/notifications';
 import { clearOutbox, enqueueOutbox, loadOutbox } from '../utils/outbox';
 import {
   deleteArchivedFile,
@@ -210,6 +219,14 @@ export function Workspace({
   const [editingTitle, setEditingTitle] = useState<boolean>(false);
   const [titleDraft, setTitleDraft] = useState<string>('');
   const [soundOn, setSoundOn] = useState<boolean>(() => poyoSound.getState().sfx);
+  const [notifyOn, setNotifyOn] = useState<boolean>(() => isOsNotificationEnabled());
+  const [notifyPerm, setNotifyPerm] = useState<NotificationPermission | 'unsupported'>(() =>
+    getOsNotificationPermission()
+  );
+  const [activityToast, setActivityToast] = useState<{
+    text: string;
+    targetTab: MobileTab;
+  } | null>(null);
   const [wsPulse, setWsPulse] = useState<number>(0);
 
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
@@ -242,6 +259,8 @@ export function Workspace({
   const objectUrlsRef = useRef<string[]>([]);
   const fileBlobsRef = useRef<Map<string, Blob>>(new Map());
   const driveLoadedRef = useRef<boolean>(false);
+  const unreadCountRef = useRef<number>(0);
+  const toastTimerRef = useRef<number | null>(null);
 
   notesRef.current = notes;
   roomTitleRef.current = roomTitle;
@@ -252,6 +271,71 @@ export function Workspace({
   useEffect(() => {
     return poyoSound.subscribe((s) => setSoundOn(s.sfx));
   }, []);
+
+  // Unlock Web Audio on first tap/click/key (essential for mobile Safari & Android Chrome)
+  useEffect(() => {
+    const unlock = () => poyoSound.unlockAudio();
+    window.addEventListener('pointerdown', unlock, { once: true });
+    window.addEventListener('keydown', unlock, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Clear unread badge and restore document title when returning to the app
+  useEffect(() => {
+    const clearUnread = () => {
+      if (document.visibilityState === 'visible') {
+        unreadCountRef.current = 0;
+        document.title = `poyo · ${roomCode}`;
+        updateAppUnreadBadge(0);
+      }
+    };
+    document.title = `poyo · ${roomCode}`;
+    document.addEventListener('visibilitychange', clearUnread);
+    window.addEventListener('focus', clearUnread);
+    return () => {
+      document.removeEventListener('visibilitychange', clearUnread);
+      window.removeEventListener('focus', clearUnread);
+      document.title = 'poyo';
+      updateAppUnreadBadge(0);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, [roomCode]);
+
+  const triggerIncomingAlert = useCallback(
+    (kind: 'note' | 'file', summary: string) => {
+      // 8-second anti-spam cooldown enforced inside poyoSound.playEvent & sendOsNotification
+      poyoSound.playEvent(kind);
+
+      const isHidden = document.visibilityState === 'hidden' || !document.hasFocus();
+      if (isHidden) {
+        unreadCountRef.current += 1;
+        document.title = `(${unreadCountRef.current}) poyo · ${roomCode}`;
+        updateAppUnreadBadge(unreadCountRef.current);
+        void sendOsNotification({
+          title: kind === 'file' ? `poyo · new file (${roomCode})` : `poyo · new note (${roomCode})`,
+          body: summary,
+          roomCode,
+        });
+      } else {
+        setActivityToast({
+          text: kind === 'file' ? `↓ ${summary}` : `↓ ${summary}`,
+          targetTab: kind === 'file' ? 'beam' : 'notes',
+        });
+        if (toastTimerRef.current !== null) {
+          window.clearTimeout(toastTimerRef.current);
+        }
+        toastTimerRef.current = window.setTimeout(() => {
+          setActivityToast(null);
+        }, 3200);
+      }
+    },
+    [roomCode]
+  );
 
   useEffect(() => {
     return friendsPresence.subscribe(setFriendPresence);
@@ -522,7 +606,7 @@ export function Workspace({
         );
       }
     },
-    [roomCode]
+    [roomCode, triggerIncomingAlert]
   );
 
   const handleFetchFromDrive = async (
@@ -574,7 +658,7 @@ export function Workspace({
         case 'note-add': {
           setNotes((prev) => {
             if (prev.some((n) => n.id === msg.note.id)) return prev;
-            poyoSound.playEvent('note');
+            triggerIncomingAlert('note', msg.note.text.replace(/\s+/g, ' ').slice(0, 80));
             return [{ ...msg.note, sender: 'peer' }, ...prev];
           });
           break;
@@ -618,7 +702,7 @@ export function Workspace({
             ) {
               return prev;
             }
-            poyoSound.playEvent('file');
+            triggerIncomingAlert('file', rf.name);
             transferCounterRef.current += 1;
             return [
               ...prev,
@@ -670,7 +754,7 @@ export function Workspace({
         }
       }
     },
-    [roomCode]
+    [roomCode, triggerIncomingAlert]
   );
 
   useEffect(() => {
@@ -756,7 +840,7 @@ export function Workspace({
             blob,
           });
         }
-        poyoSound.playEvent('file');
+        triggerIncomingAlert('file', meta.name);
         setWsPulse((n) => n + 1);
         setTransfers((prev) =>
           prev.map((item) =>
@@ -802,6 +886,7 @@ export function Workspace({
         );
       },
       onOutgoingFileComplete: (id, viaRelay) => {
+        poyoSound.playEvent('file');
         setTransfers((prev) =>
           prev.map((item) =>
             item.id === id
@@ -842,7 +927,7 @@ export function Workspace({
       }
       objectUrlsRef.current = [];
     };
-  }, [roomCode, handleNotesAppMessage, backupTransferToDrive]);
+  }, [roomCode, handleNotesAppMessage, backupTransferToDrive, triggerIncomingAlert]);
 
   // Sync cached notes & room title once a peer connects
   useEffect(() => {
@@ -1071,6 +1156,7 @@ export function Workspace({
 
     setNotes((prev) => [{ ...record, sender: 'you' }, ...prev]);
     setDraft('');
+    poyoSound.playEvent('note');
     const msg: NotesAppMessage = { type: 'note-add', note: record };
     if (isOffline || peerStatus !== 'connected') {
       enqueueOutbox(roomCode, { id: record.id, message: msg, queuedAt: Date.now() });
@@ -1217,6 +1303,21 @@ export function Workspace({
   const handleToggleSound = () => {
     const next = poyoSound.toggleSfx();
     setSoundOn(next);
+  };
+
+  const handleToggleNotify = async () => {
+    if (!isOsNotificationSupported()) return;
+    if (notifyOn) {
+      setOsNotificationEnabled(false);
+      setNotifyOn(false);
+      return;
+    }
+    const granted = await requestOsNotificationPermission();
+    setNotifyPerm(getOsNotificationPermission());
+    setNotifyOn(granted);
+    if (granted) {
+      poyoSound.playEvent('note', true);
+    }
   };
 
   const downloadableCount = useMemo(
@@ -1931,10 +2032,30 @@ export function Workspace({
                   export .md
                 </button>
               )}
+              {notifyPerm !== 'unsupported' && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleNotify()}
+                  title={
+                    notifyPerm === 'denied'
+                      ? 'Notifications blocked in browser settings'
+                      : notifyOn
+                        ? 'Desktop & mobile notifications active (8s anti-spam)'
+                        : 'Enable desktop & mobile notifications (8s anti-spam)'
+                  }
+                  className={`cursor-pointer ${
+                    notifyOn
+                      ? 'text-[#141413] underline underline-offset-4'
+                      : 'text-[#6b6b66] hover:text-[#141413]'
+                  }`}
+                >
+                  {notifyOn ? 'notify ✓' : notifyPerm === 'denied' ? 'notify ×' : 'notify'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleToggleSound}
-                title="Toggle subtle notification chime"
+                title="Toggle notification sounds (8s anti-spam cooldown)"
                 className="text-[#6b6b66] hover:text-[#141413] cursor-pointer"
               >
                 {soundOn ? 'sfx' : 'muted'}
@@ -2153,6 +2274,21 @@ export function Workspace({
           </div>
         </section>
       </main>
+
+      {/* Subtle Swiss In-App Notification Toast */}
+      {activityToast && (
+        <button
+          type="button"
+          onClick={() => {
+            setMobileTab(activityToast.targetTab);
+            setActivityToast(null);
+          }}
+          className="fixed bottom-4 right-4 z-40 max-w-xs border border-[#141413] bg-[#fcfcfb] px-3.5 py-2 font-mono text-xs text-[#141413] flex items-center gap-2 cursor-pointer hover:bg-[#141413] hover:text-[#fcfcfb]"
+        >
+          <span className="text-[#d9381e] shrink-0" aria-hidden="true">■</span>
+          <span className="truncate">{activityToast.text}</span>
+        </button>
+      )}
 
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} />
       <DriveModal

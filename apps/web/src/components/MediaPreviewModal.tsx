@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FileTransferItem } from '../types';
 import { formatBytes, formatIndex } from '../utils/format';
 import { DeviceIcon } from './DeviceIcon';
@@ -6,6 +6,7 @@ import { DeviceIcon } from './DeviceIcon';
 export interface PreviewEntry {
   item: FileTransferItem;
   kind: 'image' | 'video';
+  motionUrl?: string;
 }
 
 interface MediaPreviewModalProps {
@@ -22,12 +23,15 @@ export function MediaPreviewModal({
   onClose,
 }: MediaPreviewModalProps) {
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(null);
+  const [playingLive, setPlayingLive] = useState<boolean>(false);
+  const liveVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const current = activeIndex >= 0 && activeIndex < entries.length ? entries[activeIndex] : null;
   const hasMultiple = entries.length > 1;
 
   useEffect(() => {
     setDimensions(null);
+    setPlayingLive(false);
     if (!current) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -47,7 +51,27 @@ export function MediaPreviewModal({
 
   if (!current || !current.item.downloadUrl) return null;
 
-  const { item, kind } = current;
+  const { item, kind, motionUrl } = current;
+  const displayImageUrl = item.previewUrl ?? item.downloadUrl;
+
+  const startLive = () => {
+    if (!motionUrl) return;
+    setPlayingLive(true);
+    const v = liveVideoRef.current;
+    if (v) {
+      v.currentTime = 0;
+      void v.play().catch(() => undefined);
+    }
+  };
+
+  const stopLive = () => {
+    setPlayingLive(false);
+    const v = liveVideoRef.current;
+    if (v) {
+      v.pause();
+      v.currentTime = 0;
+    }
+  };
 
   return (
     <div
@@ -79,6 +103,16 @@ export function MediaPreviewModal({
           </div>
 
           <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+            {kind === 'image' && motionUrl && (
+              <button
+                type="button"
+                onClick={() => (playingLive ? stopLive() : startLive())}
+                className="h-8 px-3 border border-[#141413] bg-[#fcfcfb] text-[#141413] font-mono text-xs flex items-center gap-1.5 cursor-pointer hover:bg-[#141413]/[0.05]"
+              >
+                <span className={playingLive ? 'text-[#d9381e]' : 'text-[#141413]'}>■</span>
+                <span>{playingLive ? 'stop live' : 'play live'}</span>
+              </button>
+            )}
             <a
               href={item.downloadUrl}
               download={item.name}
@@ -99,20 +133,50 @@ export function MediaPreviewModal({
         </div>
 
         {/* Full-Resolution Media Viewport */}
-        <div className="flex-1 min-h-0 flex items-center justify-center bg-[#141413] p-2 md:p-4 overflow-auto">
+        <div
+          onMouseDown={() => {
+            if (kind === 'image' && motionUrl) startLive();
+          }}
+          onMouseUp={() => {
+            if (kind === 'image' && motionUrl && playingLive) stopLive();
+          }}
+          onTouchStart={() => {
+            if (kind === 'image' && motionUrl) startLive();
+          }}
+          onTouchEnd={() => {
+            if (kind === 'image' && motionUrl && playingLive) stopLive();
+          }}
+          className="relative flex-1 min-h-0 flex items-center justify-center bg-[#141413] p-2 md:p-4 overflow-auto select-none"
+        >
           {kind === 'image' ? (
-            <img
-              key={item.id}
-              src={item.downloadUrl}
-              alt={item.name}
-              onLoad={(e) => {
-                const el = e.currentTarget;
-                if (el.naturalWidth && el.naturalHeight) {
-                  setDimensions({ w: el.naturalWidth, h: el.naturalHeight });
-                }
-              }}
-              className="max-h-full max-w-full object-contain select-none"
-            />
+            <>
+              <img
+                key={item.id}
+                src={displayImageUrl}
+                alt={item.name}
+                onLoad={(e) => {
+                  const el = e.currentTarget;
+                  if (el.naturalWidth && el.naturalHeight) {
+                    setDimensions({ w: el.naturalWidth, h: el.naturalHeight });
+                  }
+                }}
+                className={`max-h-full max-w-full object-contain select-none transition-opacity duration-150 ${
+                  playingLive ? 'opacity-0' : 'opacity-100'
+                }`}
+              />
+              {motionUrl && (
+                <video
+                  ref={liveVideoRef}
+                  src={motionUrl}
+                  playsInline
+                  loop
+                  preload="auto"
+                  className={`absolute inset-2 md:inset-4 m-auto max-h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] object-contain transition-opacity duration-150 ${
+                    playingLive ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                  }`}
+                />
+              )}
+            </>
           ) : (
             <video
               key={item.id}
@@ -134,6 +198,7 @@ export function MediaPreviewModal({
         {/* Bottom Hairline Bar with Prev/Next Navigation */}
         <div className="h-10 shrink-0 px-4 md:px-6 border-t border-[#141413] flex items-center justify-between font-mono text-[11px] tabular text-[#6b6b66]">
           <span>
+            {motionUrl ? 'live photo · hold or click play live · ' : ''}
             original quality · {formatBytes(item.size)}
             {dimensions ? ` · ${dimensions.w}×${dimensions.h} px` : ''}
           </span>

@@ -226,7 +226,7 @@ export function RoomVaultDrawer({
                             </>
                           ) : (
                             <img
-                              src={item.downloadUrl}
+                              src={item.previewUrl ?? item.downloadUrl}
                               alt={item.name}
                               className="w-full h-full object-cover group-hover:opacity-90 transition-opacity"
                             />

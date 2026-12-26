@@ -27,6 +27,8 @@ export interface FileTransferItem {
   streamedToDisk?: boolean;
   viaRelay?: boolean;
   downloadUrl?: string;
+  /** Display-only decoded preview URL (e.g. for .HEIC on Chrome/Edge) while downloadUrl stays 100% original */
+  previewUrl?: string;
   driveFileId?: string;
   driveSyncState?: 'saving' | 'saved' | 'remote' | 'loading';
   error?: string;

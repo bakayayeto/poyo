@@ -171,9 +171,9 @@ export async function saveFileToArchive(params: {
 
 export async function loadArchivedFiles(
   roomCode: string
-): Promise<{ items: FileTransferItem[]; urls: string[] }> {
+): Promise<{ items: FileTransferItem[]; urls: string[]; blobs: Array<{ id: string; name: string; mimeType: string; blob: Blob }> }> {
   const db = await openArchiveDb();
-  if (!db) return { items: [], urls: [] };
+  if (!db) return { items: [], urls: [], blobs: [] };
 
   const normalized = roomCode.trim().toUpperCase();
 
@@ -188,9 +188,11 @@ export async function loadArchivedFiles(
         records.sort((a, b) => a.createdAt - b.createdAt);
 
         const urls: string[] = [];
+        const blobs: Array<{ id: string; name: string; mimeType: string; blob: Blob }> = [];
         const items: FileTransferItem[] = records.map((rec, i) => {
           const url = URL.createObjectURL(rec.blob);
           urls.push(url);
+          blobs.push({ id: rec.id, name: rec.name, mimeType: rec.mimeType, blob: rec.blob });
           return {
             id: rec.id,
             index: i + 1,
@@ -208,16 +210,16 @@ export async function loadArchivedFiles(
         });
 
         db.close();
-        resolve({ items, urls });
+        resolve({ items, urls, blobs });
       };
 
       req.onerror = () => {
         db.close();
-        resolve({ items: [], urls: [] });
+        resolve({ items: [], urls: [], blobs: [] });
       };
     } catch {
       db.close();
-      resolve({ items: [], urls: [] });
+      resolve({ items: [], urls: [], blobs: [] });
     }
   });
 }

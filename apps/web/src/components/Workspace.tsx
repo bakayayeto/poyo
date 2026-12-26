@@ -48,8 +48,10 @@ import {
   generateId,
 } from '../utils/format';
 import {
-  extractAndroidMotionVideo,
+  decodeHeicPreviewBlob,
+  extractEmbeddedMotionVideo,
   getFileStem,
+  isHeicFile,
   isMotionClipName,
   isStillImageName,
 } from '../utils/livePhoto';
@@ -286,14 +288,31 @@ export function Workspace({
     })();
   }, [isOffline, peerStatus, roomCode]);
 
-  const inspectMotionPhoto = useCallback((id: string, blob: Blob) => {
-    void extractAndroidMotionVideo(blob).then((mp4Blob) => {
-      if (!mp4Blob) return;
-      const motionUrl = URL.createObjectURL(mp4Blob);
-      objectUrlsRef.current.push(motionUrl);
-      setEmbeddedMotionUrls((prev) => ({ ...prev, [id]: motionUrl }));
-    });
-  }, []);
+  const inspectMotionPhoto = useCallback(
+    (id: string, name: string, mimeType: string, blob: Blob) => {
+      // 1. Extract embedded MP4/MOV motion clip inside JPEG or single-file HEIC Motion Photos
+      void extractEmbeddedMotionVideo(blob, name).then((mp4Blob) => {
+        if (!mp4Blob) return;
+        const motionUrl = URL.createObjectURL(mp4Blob);
+        objectUrlsRef.current.push(motionUrl);
+        setEmbeddedMotionUrls((prev) => ({ ...prev, [id]: motionUrl }));
+      });
+
+      // 2. For .HEIC/.HEIF files, decode a display-only preview URL so Chrome/Edge/Firefox
+      // render crisp previews while the sent/downloaded .HEIC file stays 100% untouched.
+      if (isHeicFile(mimeType, name)) {
+        void decodeHeicPreviewBlob(blob).then((previewBlob) => {
+          if (!previewBlob) return;
+          const pUrl = URL.createObjectURL(previewBlob);
+          objectUrlsRef.current.push(pUrl);
+          setTransfers((prev) =>
+            prev.map((item) => (item.id === id ? { ...item, previewUrl: pUrl } : item))
+          );
+        });
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     return subscribeDriveAuth(() => {
@@ -314,13 +333,17 @@ export function Workspace({
   // Restore archived files from IndexedDB when re-opening a saved room
   useEffect(() => {
     let cancelled = false;
-    void loadArchivedFiles(roomCode).then(({ items, urls }) => {
+    void loadArchivedFiles(roomCode).then(({ items, urls, blobs }) => {
       if (cancelled) {
         for (const u of urls) URL.revokeObjectURL(u);
         return;
       }
       if (items.length === 0) return;
       objectUrlsRef.current.push(...urls);
+      for (const entry of blobs) {
+        fileBlobsRef.current.set(entry.id, entry.blob);
+        inspectMotionPhoto(entry.id, entry.name, entry.mimeType, entry.blob);
+      }
       setTransfers((prev) => {
         const existingIds = new Set(prev.map((t) => t.id));
         const restored = items.filter((it) => !existingIds.has(it.id));
@@ -333,7 +356,7 @@ export function Workspace({
     return () => {
       cancelled = true;
     };
-  }, [roomCode]);
+  }, [roomCode, inspectMotionPhoto]);
 
   // Keep this room saved in the local Saved Rooms index whenever notes, files, or title exist
   useEffect(() => {
@@ -515,6 +538,7 @@ export function Workspace({
       const url = URL.createObjectURL(blob);
       objectUrlsRef.current.push(url);
       fileBlobsRef.current.set(item.id, blob);
+      inspectMotionPhoto(item.id, item.name, item.mimeType, blob);
       void saveFileToArchive({
         id: item.id,
         roomCode,
@@ -719,7 +743,7 @@ export function Workspace({
         }
         if (blob) {
           fileBlobsRef.current.set(meta.id, blob);
-          inspectMotionPhoto(meta.id, blob);
+          inspectMotionPhoto(meta.id, meta.name, meta.mimeType, blob);
           void saveFileToArchive({
             id: meta.id,
             roomCode,
@@ -864,7 +888,7 @@ export function Workspace({
         const localUrl = URL.createObjectURL(file);
         objectUrlsRef.current.push(localUrl);
         fileBlobsRef.current.set(id, file);
-        inspectMotionPhoto(id, file);
+        inspectMotionPhoto(id, file.name, file.type || 'application/octet-stream', file);
         void saveFileToArchive({
           id,
           roomCode,
@@ -1230,13 +1254,15 @@ export function Workspace({
     for (const item of newestTransfers) {
       if (!item.downloadUrl) continue;
       if (isImageMime(item.mimeType, item.name)) {
-        out.push({ item, kind: 'image' });
+        const pairedMotion = livePhotoPairMap.get(item.id);
+        const motionUrl = embeddedMotionUrls[item.id] ?? pairedMotion?.downloadUrl;
+        out.push({ item, kind: 'image', motionUrl });
       } else if (isVideoMime(item.mimeType, item.name)) {
         out.push({ item, kind: 'video' });
       }
     }
     return out;
-  }, [newestTransfers]);
+  }, [newestTransfers, livePhotoPairMap, embeddedMotionUrls]);
 
   const activePreviewIndex = useMemo(() => {
     if (!previewFileId) return -1;
@@ -1661,15 +1687,19 @@ export function Workspace({
                         </div>
                       )}
 
-                      {/* Original-resolution lossless image / Live Photo / video / audio inline preview */}
+                      {/* Original-resolution lossless image / HEIC / Live Photo / video / audio inline preview */}
                       {isImage && item.downloadUrl && (() => {
                         const pairedMotion = livePhotoPairMap.get(item.id);
                         const motionUrl =
                           embeddedMotionUrls[item.id] ?? pairedMotion?.downloadUrl;
+                        const displayStillUrl = item.previewUrl ?? item.downloadUrl;
+                        const decodingHeic =
+                          isHeicFile(item.mimeType, item.name) && !item.previewUrl;
+
                         if (motionUrl) {
                           return (
                             <LivePhotoPreview
-                              stillUrl={item.downloadUrl}
+                              stillUrl={displayStillUrl}
                               motionUrl={motionUrl}
                               alt={item.name}
                               onOpenFullPreview={() => setPreviewFileId(item.id)}
@@ -1682,13 +1712,18 @@ export function Workspace({
                               type="button"
                               onClick={() => setPreviewFileId(item.id)}
                               title="Click to inspect full-resolution preview"
-                              className="block cursor-zoom-in border border-[rgba(20,20,19,0.2)] hover:border-[#141413] bg-[#fcfcfb] focus:outline-none"
+                              className="relative block cursor-zoom-in border border-[rgba(20,20,19,0.2)] hover:border-[#141413] bg-[#fcfcfb] focus:outline-none"
                             >
                               <img
-                                src={item.downloadUrl}
+                                src={displayStillUrl}
                                 alt={item.name}
                                 className="max-h-56 w-auto max-w-full object-contain block"
                               />
+                              {decodingHeic && (
+                                <span className="absolute bottom-2 left-2 px-1.5 py-0.5 bg-[#fcfcfb]/95 border border-[#141413] font-mono text-[10px] text-[#6b6b66]">
+                                  decoding heic preview…
+                                </span>
+                              )}
                             </button>
                           </div>
                         );

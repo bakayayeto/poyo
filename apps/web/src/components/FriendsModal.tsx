@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { poyoSound } from '../audio/poyoSoundEngine';
 import {
@@ -36,6 +36,8 @@ export function FriendsModal({ open, onClose, onOpenFriendRoom }: FriendsModalPr
   const [addName, setAddName] = useState<string>('');
   const [addError, setAddError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<boolean>(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     return friendsPresence.subscribe(setPresence);
@@ -53,11 +55,11 @@ export function FriendsModal({ open, onClose, onOpenFriendRoom }: FriendsModalPr
     friendsPresence.refreshFriends();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

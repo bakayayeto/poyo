@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   connectGoogleDrive,
   deleteDriveFile,
@@ -59,6 +59,8 @@ export function DriveModal({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState<string>('');
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const syncState = () => {
@@ -119,11 +121,11 @@ export function DriveModal({
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, activeRoomCode, onClose]);
+  }, [open, activeRoomCode]);
 
   useEffect(() => {
     if (open && connected && tab === 'files') {

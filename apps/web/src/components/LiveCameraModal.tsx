@@ -38,6 +38,10 @@ export function LiveCameraModal({ open, onClose, onCaptureFiles }: LiveCameraMod
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const onCloseRef = useRef(onClose);
+  const capturingRef = useRef(capturingLive);
+  onCloseRef.current = onClose;
+  capturingRef.current = capturingLive;
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -112,7 +116,7 @@ export function LiveCameraModal({ open, onClose, onCaptureFiles }: LiveCameraMod
     void start();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !capturingLive) onClose();
+      if (e.key === 'Escape' && !capturingRef.current) onCloseRef.current();
     };
     window.addEventListener('keydown', onKeyDown);
 
@@ -121,7 +125,7 @@ export function LiveCameraModal({ open, onClose, onCaptureFiles }: LiveCameraMod
       window.removeEventListener('keydown', onKeyDown);
       stopCamera();
     };
-  }, [open, facing, stopCamera, onClose, capturingLive]);
+  }, [open, facing, stopCamera]);
 
   if (!open) return null;
 

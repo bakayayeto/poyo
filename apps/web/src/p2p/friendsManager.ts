@@ -70,6 +70,16 @@ export function getMyIdentity(): UserIdentity {
   return fresh;
 }
 
+/** Returns the user's custom display name if set (omits default placeholder 'me') */
+export function getCustomDisplayName(): string | undefined {
+  const { displayName, friendId } = getMyIdentity();
+  const clean = displayName.trim();
+  if (!clean || clean.toLowerCase() === 'me' || clean === friendId) {
+    return undefined;
+  }
+  return clean;
+}
+
 export function saveMyIdentity(identity: UserIdentity): UserIdentity {
   const clean: UserIdentity = {
     friendId: normalizeFriendId(identity.friendId) || generateFriendId(),

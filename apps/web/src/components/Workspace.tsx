@@ -27,7 +27,11 @@ import {
   promptDiskWritable,
   saveBlobToDiskWithPicker,
 } from '../p2p/fileTransfer';
-import { friendsPresence, type FriendPresenceState } from '../p2p/friendsManager';
+import {
+  friendsPresence,
+  getCustomDisplayName,
+  type FriendPresenceState,
+} from '../p2p/friendsManager';
 import { PeerManager } from '../p2p/peerManager';
 import type {
   ConnectionTransport,
@@ -558,13 +562,14 @@ export function Workspace({
 
     const timer = window.setTimeout(() => {
       const records: NoteRecord[] = notes.map(
-        ({ id, text, createdAt, updatedAt, pinned, device }) => ({
+        ({ id, text, createdAt, updatedAt, pinned, device, senderName }) => ({
           id,
           text,
           createdAt,
           updatedAt,
           pinned,
           device,
+          senderName,
         })
       );
       void saveDriveNotes(roomCode, records, roomTitle || undefined).catch(() => undefined);
@@ -596,6 +601,7 @@ export function Workspace({
             size: blob.size,
             mimeType,
             device: localDevice,
+            senderName: getCustomDisplayName(),
           },
         });
       } catch {
@@ -658,7 +664,11 @@ export function Workspace({
         case 'note-add': {
           setNotes((prev) => {
             if (prev.some((n) => n.id === msg.note.id)) return prev;
-            triggerIncomingAlert('note', msg.note.text.replace(/\s+/g, ' ').slice(0, 80));
+            const authorPrefix = msg.note.senderName ? `${msg.note.senderName}: ` : '';
+            triggerIncomingAlert(
+              'note',
+              `${authorPrefix}${msg.note.text.replace(/\s+/g, ' ').slice(0, 80)}`
+            );
             return [{ ...msg.note, sender: 'peer' }, ...prev];
           });
           break;
@@ -702,7 +712,8 @@ export function Workspace({
             ) {
               return prev;
             }
-            triggerIncomingAlert('file', rf.name);
+            const fileLabel = rf.senderName ? `${rf.senderName} · ${rf.name}` : rf.name;
+            triggerIncomingAlert('file', fileLabel);
             transferCounterRef.current += 1;
             return [
               ...prev,
@@ -718,6 +729,7 @@ export function Workspace({
                 bytesTransferred: rf.size,
                 speedMbps: 0,
                 device: rf.device,
+                senderName: rf.senderName,
                 driveFileId: rf.driveFileId,
                 driveSyncState: 'remote',
               },
@@ -793,6 +805,7 @@ export function Workspace({
             bytesTransferred: 0,
             speedMbps: 0,
             device: meta.device,
+            senderName: meta.senderName,
             sha256: meta.sha256,
             viaRelay,
           },
@@ -837,10 +850,12 @@ export function Workspace({
             mimeType: meta.mimeType,
             direction: 'in',
             device: meta.device,
+            senderName: meta.senderName,
             blob,
           });
         }
-        triggerIncomingAlert('file', meta.name);
+        const incomingLabel = meta.senderName ? `${meta.senderName} · ${meta.name}` : meta.name;
+        triggerIncomingAlert('file', incomingLabel);
         setWsPulse((n) => n + 1);
         setTransfers((prev) =>
           prev.map((item) =>
@@ -937,13 +952,14 @@ export function Workspace({
     if (notesRef.current.length === 0 && !roomTitleRef.current) return;
 
     const payload: NoteRecord[] = notesRef.current.map(
-      ({ id, text, createdAt, updatedAt, pinned, device }) => ({
+      ({ id, text, createdAt, updatedAt, pinned, device, senderName }) => ({
         id,
         text,
         createdAt,
         updatedAt,
         pinned,
         device,
+        senderName,
       })
     );
 
@@ -1152,6 +1168,7 @@ export function Workspace({
       createdAt: Date.now(),
       pinned: false,
       device: localDevice,
+      senderName: getCustomDisplayName(),
     };
 
     setNotes((prev) => [{ ...record, sender: 'you' }, ...prev]);
@@ -1277,7 +1294,8 @@ export function Workspace({
         const ts = new Date(n.createdAt).toLocaleString();
         const dev = n.device ? ` (${n.device})` : '';
         const pin = n.pinned ? ' [pinned]' : '';
-        return `### ${ts} · ${n.sender}${dev}${pin}\n\n${n.text}\n`;
+        const author = n.sender === 'you' ? 'you' : n.senderName || 'peer';
+        return `### ${ts} · ${author}${dev}${pin}\n\n${n.text}\n`;
       })
       .join('\n---\n\n');
 
@@ -1856,6 +1874,9 @@ export function Workspace({
                       {item.status === 'complete' && (
                         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular text-[#6b6b66]">
                           <span>
+                            {item.direction === 'in' && item.senderName
+                              ? `from ${item.senderName} · `
+                              : ''}
                             {item.streamedToDisk
                               ? 'saved straight to disk · lossless'
                               : item.driveSyncState === 'remote'
@@ -2163,7 +2184,9 @@ export function Workspace({
                           <span>{formatTimestamp(note.createdAt)}</span>
                           <span>·</span>
                           <DeviceIcon device={note.device} />
-                          <span className="text-[#141413]">{note.sender}</span>
+                          <span className="text-[#141413]">
+                            {note.sender === 'you' ? 'you' : note.senderName || 'peer'}
+                          </span>
                           {queuedNoteIds.has(note.id) && (
                             <span title="Saved in offline outbox — will auto-send when peer/signal returns">
                               · queued

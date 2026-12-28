@@ -22,6 +22,7 @@ export interface FileTransferItem {
   bytesTransferred: number;
   speedMbps: number;
   device?: DeviceType;
+  senderName?: string;
   sha256?: string;
   verifiedLossless?: boolean;
   streamedToDisk?: boolean;
@@ -41,6 +42,7 @@ export interface NoteRecord {
   updatedAt?: number;
   pinned: boolean;
   device?: DeviceType;
+  senderName?: string;
 }
 
 export interface NoteItem extends NoteRecord {
@@ -55,6 +57,7 @@ export interface FileMetaPayload {
   totalChunks: number;
   startOffset?: number;
   device?: DeviceType;
+  senderName?: string;
   sha256?: string;
 }
 
@@ -65,6 +68,7 @@ export interface DriveSharedFilePayload {
   size: number;
   mimeType: string;
   device?: DeviceType;
+  senderName?: string;
 }
 
 export type NotesAppMessage =

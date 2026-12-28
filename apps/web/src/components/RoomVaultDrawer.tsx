@@ -291,7 +291,12 @@ export function RoomVaultDrawer({
                           {item.name}
                         </p>
                         <p className="font-mono text-[10px] tabular text-[#6b6b66] mt-0.5">
-                          {formatBytes(item.size)} · {item.direction === 'out' ? '↑ out' : '↓ in'}
+                          {formatBytes(item.size)} ·{' '}
+                          {item.direction === 'out'
+                            ? '↑ out'
+                            : item.senderName
+                              ? `↓ ${item.senderName}`
+                              : '↓ in'}
                         </p>
                       </div>
                     </div>
@@ -403,7 +408,9 @@ export function RoomVaultDrawer({
                         <span>{formatTimestamp(note.createdAt)}</span>
                         <span>·</span>
                         <DeviceIcon device={note.device} className="w-2.5 h-2.5" />
-                        <span className="text-[#141413]">{note.sender}</span>
+                        <span className="text-[#141413]">
+                          {note.sender === 'you' ? 'you' : note.senderName || 'peer'}
+                        </span>
                       </div>
                       <div className="flex items-center gap-3 text-[#141413]">
                         <button

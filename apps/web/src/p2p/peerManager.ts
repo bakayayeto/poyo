@@ -29,6 +29,7 @@ import {
   type FileWritableHandle,
   type TransferProgress,
 } from './fileTransfer';
+import { getCustomDisplayName } from './friendsManager';
 import { MqttRelay } from './mqttRelay';
 
 export interface PeerManagerCallbacks {
@@ -1204,6 +1205,7 @@ export class PeerManager {
       mimeType: file.type || 'application/octet-stream',
       totalChunks,
       device: this.deviceType,
+      senderName: getCustomDisplayName(),
       sha256,
     };
 
@@ -1291,12 +1293,14 @@ export class PeerManager {
           this.outgoingQueue.shift();
           try {
             // Broadcast simultaneously to all direct P2P peers in the room
+            const senderName = getCustomDisplayName();
             await Promise.all(
               targetSlots.map((slot) =>
                 sendFileOverChannel({
                   id: item.id,
                   file: item.file,
                   device: this.deviceType,
+                  senderName,
                   startOffset: item.startOffset ?? 0,
                   filesChannel: slot.filesChannel!,
                   sendControl: (message) => this.sendDirectNotesMessage(slot, message),

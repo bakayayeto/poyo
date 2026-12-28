@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getCustomDisplayName } from '../p2p/friendsManager';
 import { PeerManager } from '../p2p/peerManager';
 import type {
   ConnectionTransport,
@@ -126,6 +127,7 @@ export function WidgetView({ initialRoomCode, onOpenFullApp }: WidgetViewProps) 
       createdAt: Date.now(),
       pinned: false,
       device: localDevice,
+      senderName: getCustomDisplayName(),
     };
     setNotes((prev) => [{ ...record, sender: 'you' }, ...prev]);
     setDraft('');
@@ -271,7 +273,9 @@ export function WidgetView({ initialRoomCode, onOpenFullApp }: WidgetViewProps) 
                   <span>{formatTimestamp(n.createdAt)}</span>
                   <span>·</span>
                   <DeviceIcon device={n.device} className="w-2.5 h-2.5" />
-                  <span className="text-[#141413]">{n.sender}</span>
+                  <span className="text-[#141413]">
+                    {n.sender === 'you' ? 'you' : n.senderName || 'peer'}
+                  </span>
                 </div>
                 <p className="mt-1 text-xs text-[#141413] line-clamp-2 break-words">
                   {n.text}

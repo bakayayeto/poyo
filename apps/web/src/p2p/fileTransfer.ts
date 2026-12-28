@@ -112,6 +112,7 @@ export async function sendFileOverChannel(params: {
   id: string;
   file: File;
   device: DeviceType;
+  senderName?: string;
   startOffset?: number;
   filesChannel: RTCDataChannel;
   sendControl: (message: NotesAppMessage) => Promise<void>;
@@ -122,6 +123,7 @@ export async function sendFileOverChannel(params: {
     id,
     file,
     device,
+    senderName,
     startOffset = 0,
     filesChannel,
     sendControl,
@@ -144,6 +146,7 @@ export async function sendFileOverChannel(params: {
     totalChunks,
     startOffset: safeOffset,
     device,
+    senderName,
     sha256,
   };
 

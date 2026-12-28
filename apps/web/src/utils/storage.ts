@@ -24,6 +24,7 @@ interface ArchivedFileRecord {
   mimeType: string;
   direction: TransferDirection;
   device?: DeviceType;
+  senderName?: string;
   createdAt: number;
   blob: Blob;
 }
@@ -130,6 +131,7 @@ export async function saveFileToArchive(params: {
   mimeType: string;
   direction: TransferDirection;
   device?: DeviceType;
+  senderName?: string;
   blob: Blob;
 }): Promise<void> {
   if (params.blob.size > MAX_ARCHIVE_FILE_BYTES) return;
@@ -150,6 +152,7 @@ export async function saveFileToArchive(params: {
         mimeType: params.mimeType,
         direction: params.direction,
         device: params.device,
+        senderName: params.senderName,
         createdAt: Date.now(),
         blob: params.blob,
       };
@@ -205,6 +208,7 @@ export async function loadArchivedFiles(
             bytesTransferred: rec.size,
             speedMbps: 0,
             device: rec.device,
+            senderName: rec.senderName,
             downloadUrl: url,
           };
         });

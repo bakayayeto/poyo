@@ -1,4 +1,5 @@
 import type {
+  ConnectedPeerInfo,
   ConnectionTransport,
   DeviceType,
   FileMetaPayload,
@@ -10,6 +11,7 @@ import type {
   SignalingMode,
 } from '../types';
 import { detectDeviceType, generateId } from '../utils/format';
+import { normalizeIp } from './ipResolver';
 import {
   computeBlobSha256,
   decryptBase64ToBytes,
@@ -56,6 +58,8 @@ export interface PeerManagerCallbacks {
   onOutgoingFileProgress: (progress: TransferProgress) => void;
   onOutgoingFileComplete: (id: string, viaRelay: boolean) => void;
   onOutgoingFileError: (id: string, message: string) => void;
+  onPeersChange?: (peers: ConnectedPeerInfo[]) => void;
+  onBannedPeerAttempt?: (ip: string, peerId: string) => void;
   requestDiskWriter?: (meta: FileMetaPayload) => Promise<FileWritableHandle | null>;
 }
 
@@ -80,6 +84,11 @@ interface PeerSlot {
   fileReceiver: FileReceiver;
   seenViaRelay: boolean;
   lastSeenAt: number;
+  connectedAt: number;
+  friendId?: string;
+  name?: string;
+  device?: DeviceType;
+  ip?: string;
 }
 
 interface IncomingRelayFile {
@@ -184,6 +193,9 @@ export class PeerManager {
 
   // Multi-peer mesh: supports 2, 3, 4+ simultaneous devices in a room
   private peers = new Map<string, PeerSlot>();
+  private bannedIps = new Set<string>();
+  private bannedPeerIds = new Set<string>();
+  private localProfile: { friendId: string; name?: string; ip?: string } | null = null;
   private pendingNotesQueue: NotesAppMessage[] = [];
   private roomKeyPromise: Promise<CryptoKey | null>;
 
@@ -356,7 +368,130 @@ export class PeerManager {
     );
   }
 
-  async sendNotesAppMessage(message: NotesAppMessage, targetPeerId?: string): Promise<void> {
+  getLocalPeerId(): string {
+    return this.peerId;
+  }
+
+  getConnectedPeers(): ConnectedPeerInfo[] {
+    const now = Date.now();
+    const list: ConnectedPeerInfo[] = [];
+    for (const slot of this.peers.values()) {
+      if (slot.ip && this.bannedIps.has(normalizeIp(slot.ip))) continue;
+      if (this.bannedPeerIds.has(slot.peerId)) continue;
+      const p2pReady = this.isSlotP2PReady(slot);
+      const relayReady = slot.seenViaRelay && now - slot.lastSeenAt < RELAY_PEER_TTL_MS;
+      if (!p2pReady && !relayReady) continue;
+      list.push({
+        peerId: slot.peerId,
+        friendId: slot.friendId,
+        name: slot.name,
+        device: slot.device,
+        ip: slot.ip,
+        transport: p2pReady ? 'p2p' : 'relay',
+        connectedAt: slot.connectedAt,
+      });
+    }
+    return list;
+  }
+
+  setBannedIps(ips: string[]): void {
+    const next = new Set(ips.map((ip) => normalizeIp(ip)).filter(Boolean));
+    this.bannedIps = next;
+
+    // Clear bannedPeerIds if their IP is no longer banned
+    for (const [peerId, slot] of Array.from(this.peers.entries())) {
+      if (slot.ip && next.has(normalizeIp(slot.ip))) {
+        this.bannedPeerIds.add(peerId);
+        this.cleanupPeerSlot(slot, true);
+        this.peers.delete(peerId);
+      }
+    }
+
+    // If unbanning removed all IPs, also allow previously banned peerIds to reconnect
+    if (next.size === 0) {
+      this.bannedPeerIds.clear();
+    } else {
+      // Only keep bannedPeerIds that aren't explicitly unbanned; remove peerIds not tied to a banned IP
+      for (const peerId of Array.from(this.bannedPeerIds)) {
+        const slot = this.peers.get(peerId);
+        if (slot && (!slot.ip || !next.has(normalizeIp(slot.ip)))) {
+          this.bannedPeerIds.delete(peerId);
+        }
+      }
+    }
+
+    this.emitStatus();
+  }
+
+  unbanIp(ip: string): void {
+    const target = normalizeIp(ip);
+    this.bannedIps.delete(target);
+    // Allow reconnecting peers from this IP immediately
+    this.bannedPeerIds.clear();
+    this.emitStatus();
+  }
+
+  kickPeer(peerId: string, banIp?: string): void {
+    if (banIp) {
+      const normalized = normalizeIp(banIp);
+      if (normalized) {
+        this.bannedIps.add(normalized);
+      }
+      this.bannedPeerIds.add(peerId);
+    }
+
+    const slot = this.peers.get(peerId);
+    if (slot) {
+      if (banIp && slot.ip) {
+        this.bannedIps.add(normalizeIp(slot.ip));
+      }
+      this.cleanupPeerSlot(slot, true);
+      this.peers.delete(peerId);
+    }
+
+    if (banIp) {
+      const normalized = normalizeIp(banIp);
+      for (const [id, s] of Array.from(this.peers.entries())) {
+        if (s.ip && normalizeIp(s.ip) === normalized) {
+          this.bannedPeerIds.add(id);
+          this.cleanupPeerSlot(s, true);
+          this.peers.delete(id);
+        }
+      }
+    }
+
+    this.emitStatus();
+  }
+
+  setLocalProfile(profile: { friendId: string; name?: string; ip?: string }): void {
+    this.localProfile = profile;
+    if (!this.destroyed) {
+      void this.broadcastLocalPeerInfo();
+    }
+  }
+
+  private async broadcastLocalPeerInfo(targetSlot?: PeerSlot): Promise<void> {
+    if (!this.localProfile || this.destroyed) return;
+    const msg: NotesAppMessage = {
+      type: 'peer-info',
+      peerId: this.peerId,
+      friendId: this.localProfile.friendId,
+      name: this.localProfile.name,
+      device: this.deviceType,
+      ip: this.localProfile.ip,
+    };
+    if (targetSlot) {
+      await this.sendDirectNotesMessage(targetSlot, msg);
+      return;
+    }
+    await this.sendNotesAppMessage(msg, undefined, true);
+  }
+
+  async sendNotesAppMessage(
+    message: NotesAppMessage,
+    targetPeerId?: string,
+    forceRelay = false
+  ): Promise<void> {
     if (targetPeerId) {
       const slot = this.peers.get(targetPeerId);
       if (slot?.notesChannel?.readyState === 'open') {
@@ -383,10 +518,23 @@ export class PeerManager {
       message.type === 'note-delete' ||
       message.type === 'notes-sync' ||
       message.type === 'room-title' ||
-      message.type === 'drive-file-shared';
+      message.type === 'drive-file-shared' ||
+      message.type === 'peer-info' ||
+      message.type === 'room-governance' ||
+      message.type === 'room-kick' ||
+      message.type === 'room-kick-ban' ||
+      message.type === 'room-delete-all';
 
-    if (isSyncableNoteAction && (openP2PSlots.length === 0 || hasRelayOnlyPeers)) {
-      if (openP2PSlots.length === 0 && this.pendingNotesQueue.length < 100) {
+    if (
+      forceRelay ||
+      (isSyncableNoteAction && (openP2PSlots.length === 0 || hasRelayOnlyPeers))
+    ) {
+      if (
+        !forceRelay &&
+        openP2PSlots.length === 0 &&
+        this.pendingNotesQueue.length < 100 &&
+        message.type !== 'peer-info'
+      ) {
         this.pendingNotesQueue.push(message);
       }
       await this.sendNoteOverRelay(message);
@@ -439,6 +587,7 @@ export class PeerManager {
       fileReceiver: receiver,
       seenViaRelay: false,
       lastSeenAt: Date.now(),
+      connectedAt: Date.now(),
     };
     slotRef.current = slot;
     this.peers.set(remotePeerId, slot);
@@ -473,6 +622,7 @@ export class PeerManager {
     }
 
     this.callbacks.onEncryptionChange(anyE2E);
+    this.callbacks.onPeersChange?.(this.getConnectedPeers());
 
     const totalConnected = p2pCount + relayCount;
     if (p2pCount > 0) {
@@ -684,6 +834,10 @@ export class PeerManager {
   private async handleSignalingMessage(msg: SignalingMessage): Promise<void> {
     if (this.destroyed) return;
 
+    if (msg.peerId && this.bannedPeerIds.has(msg.peerId)) {
+      return;
+    }
+
     if (msg.msgId) {
       if (this.seenMsgIds.has(msg.msgId)) return;
       this.seenMsgIds.add(msg.msgId);
@@ -696,10 +850,19 @@ export class PeerManager {
     switch (msg.type) {
       case 'note-relay': {
         if (!msg.relayNote) return;
-        if (msg.peerId && msg.peerId !== this.peerId) {
-          const slot = this.getOrCreatePeerSlot(msg.peerId);
-          slot.seenViaRelay = true;
-          slot.lastSeenAt = Date.now();
+        const senderSlot =
+          msg.peerId && msg.peerId !== this.peerId
+            ? this.getOrCreatePeerSlot(msg.peerId)
+            : null;
+        if (senderSlot) {
+          if (senderSlot.ip && this.bannedIps.has(normalizeIp(senderSlot.ip))) {
+            this.callbacks.onBannedPeerAttempt?.(senderSlot.ip, senderSlot.peerId);
+            this.cleanupPeerSlot(senderSlot, true);
+            this.peers.delete(senderSlot.peerId);
+            return;
+          }
+          senderSlot.seenViaRelay = true;
+          senderSlot.lastSeenAt = Date.now();
           this.emitStatus();
         }
         try {
@@ -712,9 +875,9 @@ export class PeerManager {
               msg.relayNote.data
             );
             const appMessage = JSON.parse(plaintext) as NotesAppMessage;
-            this.dispatchAppMessage(null, appMessage);
+            this.dispatchAppMessage(senderSlot, appMessage);
           } else if (msg.relayNote.raw) {
-            this.dispatchAppMessage(null, msg.relayNote.raw);
+            this.dispatchAppMessage(senderSlot, msg.relayNote.raw);
           }
         } catch {
           // Ignore undecryptable relay note
@@ -1068,6 +1231,7 @@ export class PeerManager {
       this.emitStatus();
       this.startCryptoHandshake(slot);
       void this.flushPendingNotes(slot);
+      void this.broadcastLocalPeerInfo(slot);
     };
 
     channel.onmessage = (event) => {
@@ -1170,6 +1334,38 @@ export class PeerManager {
   }
 
   private dispatchAppMessage(slot: PeerSlot | null, message: NotesAppMessage): void {
+    if (message.type === 'peer-info') {
+      if (message.peerId === this.peerId) return;
+      const normalizedIp = message.ip ? normalizeIp(message.ip) : undefined;
+      if (normalizedIp && this.bannedIps.has(normalizedIp)) {
+        this.bannedPeerIds.add(message.peerId);
+        const existing = slot ?? this.peers.get(message.peerId);
+        if (existing) {
+          this.cleanupPeerSlot(existing, true);
+          this.peers.delete(existing.peerId);
+        }
+        this.emitStatus();
+        this.callbacks.onBannedPeerAttempt?.(normalizedIp, message.peerId);
+        return;
+      }
+
+      const targetSlot = slot ?? this.getOrCreatePeerSlot(message.peerId);
+      targetSlot.friendId = message.friendId;
+      targetSlot.name = message.name;
+      targetSlot.device = message.device;
+      targetSlot.ip = normalizedIp;
+      targetSlot.lastSeenAt = Date.now();
+      this.emitStatus();
+      return;
+    }
+
+    if (slot?.ip && this.bannedIps.has(normalizeIp(slot.ip))) {
+      this.cleanupPeerSlot(slot, true);
+      this.peers.delete(slot.peerId);
+      this.emitStatus();
+      return;
+    }
+
     if (message.type === 'file-meta') {
       slot?.fileReceiver.enqueueMeta(message.meta);
       return;

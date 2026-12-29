@@ -259,6 +259,8 @@ export async function deleteSavedRoom(roomCode: string): Promise<void> {
     localStorage.setItem(ROOMS_KEY, JSON.stringify(remaining));
     localStorage.removeItem(notesStorageKey(normalized));
     localStorage.removeItem(roomTitleStorageKey(normalized));
+    localStorage.removeItem(`poyo:gov:${normalized}`);
+    localStorage.removeItem(`poyo:hidden-notes:${normalized}`);
   } catch {
     // Ignore storage errors
   }

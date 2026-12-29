@@ -33,7 +33,7 @@ import { PeerSignalDiagram } from './PeerSignalDiagram';
 
 interface LandingGateProps {
   initialRoomCode: string;
-  onEnterRoom: (roomCode: string) => void;
+  onEnterRoom: (roomCode: string, isCreator?: boolean) => void;
 }
 
 interface RoomListItem extends SavedRoomSummary {
@@ -58,6 +58,9 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
   const [pulseNonce, setPulseNonce] = useState<number>(0);
 
   const coordsSpanRef = useRef<HTMLSpanElement | null>(null);
+  const generatedCodesRef = useRef<Set<string>>(
+    new Set([normalizeRoomCode(initialRoomCode)])
+  );
 
   const { isStandalone } = usePwaInstall();
   const { isRefreshing, refreshApp } = useAppUpdate(false);
@@ -163,18 +166,21 @@ export function LandingGate({ initialRoomCode, onEnterRoom }: LandingGateProps) 
     e.preventDefault();
     if (!canEnter) return;
     poyoSound.playEnterRoom();
-    onEnterRoom(normalized);
+    const isCreator = generatedCodesRef.current.has(normalized);
+    onEnterRoom(normalized, isCreator);
   };
 
   const handleRegenerate = () => {
     poyoSound.playDetent(1.0);
     setPulseNonce((n) => n + 1);
-    setRoomCode(generateRoomCode());
+    const nextCode = generateRoomCode();
+    generatedCodesRef.current.add(normalizeRoomCode(nextCode));
+    setRoomCode(nextCode);
   };
 
   const handleEnterSaved = (code: string) => {
     poyoSound.playEnterRoom();
-    onEnterRoom(code);
+    onEnterRoom(code, false);
   };
 
   const handleDeleteRoom = async (code: string) => {

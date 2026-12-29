@@ -30,16 +30,24 @@ import {
 import {
   friendsPresence,
   getCustomDisplayName,
+  getMyIdentity,
   type FriendPresenceState,
 } from '../p2p/friendsManager';
+import {
+  getCachedLocalIp,
+  normalizeIp,
+  resolveLocalPublicIp,
+} from '../p2p/ipResolver';
 import { PeerManager } from '../p2p/peerManager';
 import type {
+  ConnectedPeerInfo,
   ConnectionTransport,
   FileTransferItem,
   NoteItem,
   NoteRecord,
   NotesAppMessage,
   PeerStatus,
+  RoomGovernance,
   SignalingMode,
 } from '../types';
 import {
@@ -70,7 +78,18 @@ import {
 } from '../utils/notifications';
 import { clearOutbox, enqueueOutbox, loadOutbox } from '../utils/outbox';
 import {
+  addBannedIpToGovernance,
+  clearRoomGovernance,
+  createRoomAsOwner,
+  isIpBannedInGovernance,
+  isRoomOwner,
+  loadRoomGovernance,
+  removeBannedIpFromGovernance,
+  saveRoomGovernance,
+} from '../utils/roomGovernance';
+import {
   deleteArchivedFile,
+  deleteSavedRoom,
   loadArchivedFiles,
   loadRoomTitle,
   notesStorageKey,
@@ -90,6 +109,7 @@ import { LivePhotoPreview } from './LivePhotoPreview';
 import { MediaPreviewModal, type PreviewEntry } from './MediaPreviewModal';
 import { ReplyIcon } from './ReplyIcon';
 import { hasChecklist, hasLinks, NoteBody, toggleChecklistInText } from './NoteBody';
+import { RoomAdminModal } from './RoomAdminModal';
 import { RoomQrModal } from './RoomQrModal';
 import { RoomVaultDrawer } from './RoomVaultDrawer';
 
@@ -216,7 +236,38 @@ export function Workspace({
   onLeave,
 }: WorkspaceProps) {
   const localDevice = useMemo(() => detectDeviceType(), []);
+  const myIdentity = useMemo(() => getMyIdentity(), []);
   const { isStandalone } = usePwaInstall();
+
+  const [governance, setGovernance] = useState<RoomGovernance | null>(() =>
+    loadRoomGovernance(roomCode)
+  );
+  const [localIp, setLocalIp] = useState<string | null>(() => getCachedLocalIp());
+  const [connectedPeers, setConnectedPeers] = useState<ConnectedPeerInfo[]>([]);
+  const [adminOpen, setAdminOpen] = useState<boolean>(false);
+  const [reconnectNonce, setReconnectNonce] = useState<number>(0);
+  const [checkingUnban, setCheckingUnban] = useState<boolean>(false);
+  const [unbanStatusNote, setUnbanStatusNote] = useState<string | null>(null);
+  const [accessBlock, setAccessBlock] = useState<{
+    kind: 'kicked' | 'banned' | 'deleted';
+    by?: string;
+    ip?: string;
+  } | null>(() => {
+    const initialGov = loadRoomGovernance(roomCode);
+    const cachedIp = getCachedLocalIp();
+    if (
+      initialGov &&
+      !isRoomOwner(initialGov, getMyIdentity().friendId) &&
+      isIpBannedInGovernance(initialGov, cachedIp)
+    ) {
+      return {
+        kind: 'banned',
+        by: initialGov.ownerName,
+        ip: cachedIp ?? undefined,
+      };
+    }
+    return null;
+  });
 
   const [peerStatus, setPeerStatus] = useState<PeerStatus>('waiting');
   const [peerCount, setPeerCount] = useState<number>(0);
@@ -303,9 +354,19 @@ export function Workspace({
   const unreadCountRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const locallyHiddenIdsRef = useRef<Set<string>>(loadLocallyHiddenNoteIds(roomCode));
+  const governanceRef = useRef<RoomGovernance | null>(governance);
+  const localIpRef = useRef<string | null>(localIp);
+  const accessBlockRef = useRef(accessBlock);
+  const checkingUnbanRef = useRef<boolean>(false);
+  const checkingUnbanTimerRef = useRef<number | null>(null);
 
   notesRef.current = notes;
   roomTitleRef.current = roomTitle;
+  governanceRef.current = governance;
+  localIpRef.current = localIp;
+  accessBlockRef.current = accessBlock;
+
+  const isOwner = isRoomOwner(governance, myIdentity.friendId);
 
   const canWebShare =
     typeof navigator !== 'undefined' && typeof navigator.share === 'function';
@@ -345,8 +406,41 @@ export function Workspace({
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (checkingUnbanTimerRef.current !== null) {
+        window.clearTimeout(checkingUnbanTimerRef.current);
+      }
     };
   }, [roomCode]);
+
+  // Resolve local public IP (for peer roster & owner IP kick/ban enforcement)
+  useEffect(() => {
+    let cancelled = false;
+    void resolveLocalPublicIp().then((ip) => {
+      if (cancelled) return;
+      setLocalIp(ip);
+      localIpRef.current = ip;
+      peerRef.current?.setLocalProfile({
+        friendId: myIdentity.friendId,
+        name: getCustomDisplayName(),
+        ip,
+      });
+
+      const gov = governanceRef.current;
+      if (gov && !isRoomOwner(gov, myIdentity.friendId) && isIpBannedInGovernance(gov, ip)) {
+        setAccessBlock({ kind: 'banned', by: gov.ownerName, ip });
+        peerRef.current?.disconnect();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [myIdentity.friendId]);
+
+  // Keep PeerManager's active banned-IP filter synced with room governance
+  useEffect(() => {
+    const ips = (governance?.bannedIps ?? []).map((b) => b.ip);
+    peerRef.current?.setBannedIps(ips);
+  }, [governance]);
 
   const triggerIncomingAlert = useCallback(
     (kind: 'note' | 'file', summary: string) => {
@@ -884,12 +978,141 @@ export function Workspace({
           });
           break;
         }
+        case 'room-governance': {
+          const incoming = msg.governance;
+          if (!incoming || !incoming.ownerId) break;
+          const current = governanceRef.current;
+          const iAmCurrentOwner = isRoomOwner(current, myIdentity.friendId);
+          const acceptIncoming =
+            !current ||
+            incoming.ownerId === current.ownerId ||
+            (!iAmCurrentOwner && incoming.createdAt <= current.createdAt);
+
+          if (!acceptIncoming) break;
+
+          saveRoomGovernance(incoming);
+          setGovernance(incoming);
+          governanceRef.current = incoming;
+
+          if (!isRoomOwner(incoming, myIdentity.friendId)) {
+            const myIp = localIpRef.current;
+            if (isIpBannedInGovernance(incoming, myIp)) {
+              if (checkingUnbanTimerRef.current !== null) {
+                window.clearTimeout(checkingUnbanTimerRef.current);
+                checkingUnbanTimerRef.current = null;
+              }
+              setCheckingUnban(false);
+              checkingUnbanRef.current = false;
+              setUnbanStatusNote('still banned by room owner');
+              setAccessBlock({
+                kind: 'banned',
+                by: incoming.ownerName,
+                ip: myIp ?? undefined,
+              });
+              peerRef.current?.disconnect();
+            } else if (accessBlockRef.current?.kind === 'banned') {
+              if (checkingUnbanTimerRef.current !== null) {
+                window.clearTimeout(checkingUnbanTimerRef.current);
+                checkingUnbanTimerRef.current = null;
+              }
+              setCheckingUnban(false);
+              checkingUnbanRef.current = false;
+              setUnbanStatusNote(null);
+              setAccessBlock(null);
+            }
+          }
+          break;
+        }
+        case 'room-kick': {
+          const current = governanceRef.current;
+          if (current && msg.ownerId !== current.ownerId) break;
+          if (isRoomOwner(current, myIdentity.friendId)) break;
+
+          const myPeerId = peerRef.current?.getLocalPeerId();
+          const myIp = localIpRef.current;
+          const matchesMe =
+            (myPeerId && msg.targetPeerId === myPeerId) ||
+            Boolean(msg.targetIp && myIp && normalizeIp(msg.targetIp) === normalizeIp(myIp));
+
+          if (matchesMe) {
+            peerRef.current?.disconnect();
+            setAccessBlock({
+              kind: 'kicked',
+              by: msg.kickedBy || current?.ownerName,
+              ip: myIp ?? undefined,
+            });
+          }
+          break;
+        }
+        case 'room-kick-ban': {
+          const current = governanceRef.current;
+          if (current && msg.ownerId !== current.ownerId) break;
+
+          const normalizedTargetIp = normalizeIp(msg.targetIp);
+          if (current && normalizedTargetIp) {
+            const updated = addBannedIpToGovernance(current, {
+              ip: normalizedTargetIp,
+              bannedAt: Date.now(),
+            });
+            setGovernance(updated);
+            governanceRef.current = updated;
+          }
+
+          if (isRoomOwner(current, myIdentity.friendId)) break;
+
+          const myPeerId = peerRef.current?.getLocalPeerId();
+          const myIp = localIpRef.current;
+          const matchesMe =
+            (myPeerId && msg.targetPeerId === myPeerId) ||
+            Boolean(myIp && normalizedTargetIp && normalizeIp(myIp) === normalizedTargetIp);
+
+          if (matchesMe) {
+            if (checkingUnbanTimerRef.current !== null) {
+              window.clearTimeout(checkingUnbanTimerRef.current);
+              checkingUnbanTimerRef.current = null;
+            }
+            setCheckingUnban(false);
+            checkingUnbanRef.current = false;
+            setUnbanStatusNote('still banned by room owner');
+            peerRef.current?.disconnect();
+            setAccessBlock({
+              kind: 'banned',
+              by: msg.bannedBy || current?.ownerName,
+              ip: myIp ?? normalizedTargetIp,
+            });
+          }
+          break;
+        }
+        case 'room-delete-all': {
+          const current = governanceRef.current;
+          if (current && msg.ownerId !== current.ownerId) break;
+          peerRef.current?.disconnect();
+          setNotes([]);
+          setTransfers([]);
+          setAdminOpen(false);
+          clearOutbox(roomCode);
+          clearRoomGovernance(roomCode);
+          void deleteSavedRoom(roomCode);
+          setAccessBlock({
+            kind: 'deleted',
+            by: msg.deletedBy || current?.ownerName,
+          });
+          break;
+        }
       }
     },
-    [roomCode, triggerIncomingAlert]
+    [roomCode, triggerIncomingAlert, myIdentity.friendId]
   );
 
   useEffect(() => {
+    // Do not auto-connect if deleted or kicked, or banned unless actively checking unban
+    if (
+      accessBlockRef.current &&
+      !(accessBlockRef.current.kind === 'banned' && checkingUnbanRef.current)
+    ) {
+      return;
+    }
+
     const manager = new PeerManager(roomCode, {
       onStatusChange: (status, nextTransport, count) => {
         if (prevStatusRef.current !== 'connected' && status === 'connected') {
@@ -904,6 +1127,23 @@ export function Workspace({
       onSignalingModeChange: (mode) => setSignalingMode(mode),
       onEncryptionChange: (enabled) => setE2eEncrypted(enabled),
       onNotesMessage: handleNotesAppMessage,
+      onPeersChange: (peers) => setConnectedPeers(peers),
+      onBannedPeerAttempt: (ip, targetPeerId) => {
+        const gov = governanceRef.current;
+        if (!gov || !isRoomOwner(gov, myIdentity.friendId)) return;
+        void manager.sendNotesAppMessage(
+          {
+            type: 'room-kick-ban',
+            ownerId: gov.ownerId,
+            targetPeerId,
+            targetIp: ip,
+            bannedBy: getCustomDisplayName() || gov.ownerName,
+          },
+          undefined,
+          true
+        );
+        void manager.sendNotesAppMessage({ type: 'room-governance', governance: gov }, undefined, true);
+      },
       requestDiskWriter: async (meta) => {
         if (!diskStreamRef.current) return null;
         return promptDiskWritable(meta.name);
@@ -1046,7 +1286,13 @@ export function Workspace({
     });
 
     peerRef.current = manager;
+    manager.setBannedIps((governanceRef.current?.bannedIps ?? []).map((b) => b.ip));
     manager.connect();
+    manager.setLocalProfile({
+      friendId: myIdentity.friendId,
+      name: getCustomDisplayName(),
+      ip: localIpRef.current ?? undefined,
+    });
 
     const handleBeforeUnload = () => {
       manager.disconnect();
@@ -1062,7 +1308,31 @@ export function Workspace({
       }
       objectUrlsRef.current = [];
     };
-  }, [roomCode, handleNotesAppMessage, backupTransferToDrive, triggerIncomingAlert]);
+  }, [
+    roomCode,
+    reconnectNonce,
+    myIdentity.friendId,
+    handleNotesAppMessage,
+    backupTransferToDrive,
+    triggerIncomingAlert,
+  ]);
+
+  // Broadcast owner governance (ownerId + banned IPs) whenever peers connect
+  useEffect(() => {
+    if (!isOwner || !governance || peerStatus !== 'connected') return;
+    const manager = peerRef.current;
+    if (!manager) return;
+
+    const timer = window.setTimeout(() => {
+      void manager.sendNotesAppMessage(
+        { type: 'room-governance', governance },
+        undefined,
+        true
+      );
+    }, 180);
+
+    return () => window.clearTimeout(timer);
+  }, [isOwner, governance, peerStatus, connectedPeers.length]);
 
   // Sync cached notes & room title once a peer connects
   useEffect(() => {
@@ -1595,6 +1865,170 @@ export function Workspace({
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const handleClaimOwnership = () => {
+    if (governance) return;
+    const created = createRoomAsOwner(roomCode);
+    setGovernance(created);
+    governanceRef.current = created;
+    void peerRef.current?.sendNotesAppMessage(
+      { type: 'room-governance', governance: created },
+      undefined,
+      true
+    );
+  };
+
+  const handleKickPeer = (peer: ConnectedPeerInfo) => {
+    if (!isOwner || !governance) return;
+    void peerRef.current?.sendNotesAppMessage(
+      {
+        type: 'room-kick',
+        ownerId: governance.ownerId,
+        targetPeerId: peer.peerId,
+        targetIp: peer.ip,
+        kickedBy: getCustomDisplayName() || governance.ownerName,
+      },
+      undefined,
+      true
+    );
+    window.setTimeout(() => {
+      peerRef.current?.kickPeer(peer.peerId);
+    }, 140);
+  };
+
+  const handleBanPeerIp = (peer: ConnectedPeerInfo) => {
+    if (!isOwner || !governance || !peer.ip) return;
+    const next = addBannedIpToGovernance(governance, {
+      ip: peer.ip,
+      peerName: peer.name,
+      device: peer.device,
+      bannedAt: Date.now(),
+    });
+    setGovernance(next);
+    governanceRef.current = next;
+
+    void peerRef.current?.sendNotesAppMessage(
+      {
+        type: 'room-kick-ban',
+        ownerId: next.ownerId,
+        targetPeerId: peer.peerId,
+        targetIp: peer.ip,
+        bannedBy: getCustomDisplayName() || next.ownerName,
+      },
+      undefined,
+      true
+    );
+    void peerRef.current?.sendNotesAppMessage(
+      { type: 'room-governance', governance: next },
+      undefined,
+      true
+    );
+
+    window.setTimeout(() => {
+      peerRef.current?.kickPeer(peer.peerId, peer.ip);
+    }, 160);
+  };
+
+  const handleManualBanIp = (ip: string) => {
+    if (!isOwner || !governance) return;
+    const clean = normalizeIp(ip);
+    if (!clean) return;
+    const matchingPeer = connectedPeers.find(
+      (p) => p.ip && normalizeIp(p.ip) === clean
+    );
+    const next = addBannedIpToGovernance(governance, {
+      ip: clean,
+      peerName: matchingPeer?.name,
+      device: matchingPeer?.device,
+      bannedAt: Date.now(),
+    });
+    setGovernance(next);
+    governanceRef.current = next;
+
+    void peerRef.current?.sendNotesAppMessage(
+      {
+        type: 'room-kick-ban',
+        ownerId: next.ownerId,
+        targetPeerId: matchingPeer?.peerId,
+        targetIp: clean,
+        bannedBy: getCustomDisplayName() || next.ownerName,
+      },
+      undefined,
+      true
+    );
+    void peerRef.current?.sendNotesAppMessage(
+      { type: 'room-governance', governance: next },
+      undefined,
+      true
+    );
+
+    window.setTimeout(() => {
+      peerRef.current?.setBannedIps(next.bannedIps.map((b) => b.ip));
+    }, 160);
+  };
+
+  const handleUnbanIp = (ip: string) => {
+    if (!isOwner || !governance) return;
+    const next = removeBannedIpFromGovernance(governance, ip);
+    setGovernance(next);
+    governanceRef.current = next;
+    peerRef.current?.unbanIp(ip);
+    void peerRef.current?.sendNotesAppMessage(
+      { type: 'room-governance', governance: next },
+      undefined,
+      true
+    );
+  };
+
+  const handleDeleteRoomForEveryone = () => {
+    if (!isOwner || !governance) return;
+    const deletedAt = Date.now();
+    void peerRef.current?.sendNotesAppMessage(
+      {
+        type: 'room-delete-all',
+        ownerId: governance.ownerId,
+        deletedBy: getCustomDisplayName() || governance.ownerName,
+        deletedAt,
+      },
+      undefined,
+      true
+    );
+
+    window.setTimeout(() => {
+      peerRef.current?.disconnect();
+      clearOutbox(roomCode);
+      clearRoomGovernance(roomCode);
+      setAdminOpen(false);
+      void deleteSavedRoom(roomCode).finally(() => {
+        onLeave();
+      });
+    }, 320);
+  };
+
+  const handleRejoinAfterKick = () => {
+    setAccessBlock(null);
+    setUnbanStatusNote(null);
+    setReconnectNonce((n) => n + 1);
+  };
+
+  const handleCheckIfUnbanned = () => {
+    setUnbanStatusNote(null);
+    setCheckingUnban(true);
+    checkingUnbanRef.current = true;
+    setReconnectNonce((n) => n + 1);
+    if (checkingUnbanTimerRef.current !== null) {
+      window.clearTimeout(checkingUnbanTimerRef.current);
+    }
+    checkingUnbanTimerRef.current = window.setTimeout(() => {
+      checkingUnbanTimerRef.current = null;
+      setCheckingUnban(false);
+      checkingUnbanRef.current = false;
+      if (accessBlockRef.current?.kind === 'banned') {
+        peerRef.current?.disconnect();
+        setUnbanStatusNote('no unban confirmation yet · owner may be offline or ip still banned');
+      }
+    }, 4000);
+  };
+
   const handleCopyRoomLink = async () => {
     const ok = await copyToClipboard(buildRoomUrl(roomCode));
     if (ok) {
@@ -1742,6 +2176,77 @@ export function Workspace({
     });
   }, [notes, noteFilter, noteQuery, hasActiveNoteFilter]);
 
+  if (accessBlock) {
+    return (
+      <div className="relative h-dvh flex flex-col items-center justify-center bg-[#fcfcfb] text-[#141413] p-6">
+        <ArchitecturalField variant="workspace" pulseNonce={wsPulse} />
+        <div className="relative z-10 w-full max-w-md border border-[#141413] bg-[#fcfcfb]">
+          <div className="h-11 px-5 border-b border-[#141413] flex items-center justify-between font-mono text-xs">
+            <span>poyo / {roomCode}</span>
+            <span className="text-[#6b6b66]">
+              {accessBlock.kind === 'deleted'
+                ? 'room deleted'
+                : accessBlock.kind === 'banned'
+                  ? 'ip banned'
+                  : 'kicked'}
+            </span>
+          </div>
+
+          <div className="p-6 space-y-3">
+            <h1 className="font-sans text-lg font-medium lowercase tracking-tight">
+              {accessBlock.kind === 'deleted'
+                ? 'conversation deleted for everyone'
+                : accessBlock.kind === 'banned'
+                  ? 'your ip is banned from this room'
+                  : 'you were kicked from this room'}
+            </h1>
+            <p className="font-mono text-xs text-[#6b6b66] leading-relaxed">
+              {accessBlock.kind === 'deleted'
+                ? `${accessBlock.by || 'the room owner'} permanently deleted room ${roomCode} and cleared its notes and files for all peers.`
+                : accessBlock.kind === 'banned'
+                  ? `${accessBlock.by || 'the room owner'} banned your ip${accessBlock.ip ? ` (${accessBlock.ip})` : ''} from joining room ${roomCode}.`
+                  : `${accessBlock.by || 'the room owner'} removed you from room ${roomCode}.`}
+            </p>
+            {unbanStatusNote && (
+              <p className="font-mono text-[11px] text-[#141413] pt-1">
+                {unbanStatusNote}
+              </p>
+            )}
+          </div>
+
+          <div className="px-6 py-4 border-t border-[rgba(20,20,19,0.2)] flex flex-wrap items-center justify-end gap-3 font-mono text-xs">
+            {accessBlock.kind === 'kicked' && (
+              <button
+                type="button"
+                onClick={handleRejoinAfterKick}
+                className="h-9 px-4 border border-[#141413] text-[#141413] hover:bg-[#141413]/5 cursor-pointer"
+              >
+                rejoin room
+              </button>
+            )}
+            {accessBlock.kind === 'banned' && (
+              <button
+                type="button"
+                onClick={handleCheckIfUnbanned}
+                disabled={checkingUnban}
+                className="h-9 px-4 border border-[#141413] text-[#141413] hover:bg-[#141413]/5 cursor-pointer disabled:opacity-50"
+              >
+                {checkingUnban ? 'checking…' : 'check if unbanned'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onLeave}
+              className="h-9 px-4 bg-[#141413] text-[#fcfcfb] hover:bg-[#141413]/90 cursor-pointer"
+            >
+              back to poyo
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       onDragEnter={handleDragEnter}
@@ -1783,22 +2288,36 @@ export function Workspace({
           >
             media
           </button>
+          <button
+            type="button"
+            onClick={() => setAdminOpen(true)}
+            title={
+              isOwner
+                ? 'Room owner controls · manage peers, kick/ban IPs, or delete room'
+                : 'View room owner & connected peers'
+            }
+            className={`font-mono text-[11px] underline underline-offset-4 cursor-pointer shrink-0 ${
+              isOwner
+                ? 'text-[#141413] hover:opacity-70'
+                : 'text-[#6b6b66] hover:text-[#141413]'
+            }`}
+          >
+            {isOwner ? 'owner' : 'room'}
+          </button>
         </div>
 
         <div className="flex items-center justify-center">
           {peerStatus === 'connected' ? (
             <button
               type="button"
-              onClick={() => {
-                if (transport !== 'p2p') peerRef.current?.retryConnection();
-              }}
-              className="font-mono text-xs tabular flex items-center gap-1.5 cursor-pointer"
+              onClick={() => setAdminOpen(true)}
+              className="font-mono text-xs tabular flex items-center gap-1.5 cursor-pointer hover:underline underline-offset-4"
               title={
                 transport === 'p2p'
                   ? e2eEncrypted
-                    ? 'Direct P2P · AES-GCM 256-bit E2E'
-                    : 'Direct P2P · WebRTC DTLS'
-                  : 'Encrypted relay active · click to retry direct P2P'
+                    ? 'Direct P2P · AES-GCM 256-bit E2E · click for peers & room controls'
+                    : 'Direct P2P · WebRTC DTLS · click for peers & room controls'
+                  : 'Encrypted relay active · click for peers & room controls'
               }
             >
               <span className="text-[#d9381e] leading-none">■</span>
@@ -3010,7 +3529,14 @@ export function Workspace({
       />
       <FriendsModal
         open={friendsOpen}
-        onClose={() => setFriendsOpen(false)}
+        onClose={() => {
+          setFriendsOpen(false);
+          peerRef.current?.setLocalProfile({
+            friendId: myIdentity.friendId,
+            name: getCustomDisplayName(),
+            ip: localIpRef.current ?? undefined,
+          });
+        }}
         onOpenFriendRoom={(code, name) => {
           if (onSwitchRoom) onSwitchRoom(code, name);
         }}
@@ -3049,6 +3575,23 @@ export function Workspace({
         onClose={() => setDeleteConfirmNote(null)}
         onDeleteForEveryone={handleDeleteForEveryone}
         onDeleteForSelf={handleDeleteForSelf}
+      />
+      <RoomAdminModal
+        open={adminOpen}
+        roomCode={roomCode}
+        governance={governance}
+        isOwner={isOwner}
+        localIp={localIp}
+        localName={getCustomDisplayName()}
+        localDevice={localDevice}
+        connectedPeers={connectedPeers}
+        onClose={() => setAdminOpen(false)}
+        onClaimOwnership={handleClaimOwnership}
+        onKickPeer={handleKickPeer}
+        onBanPeerIp={handleBanPeerIp}
+        onManualBanIp={handleManualBanIp}
+        onUnbanIp={handleUnbanIp}
+        onDeleteRoomForEveryone={handleDeleteRoomForEveryone}
       />
     </div>
   );

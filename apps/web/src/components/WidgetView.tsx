@@ -9,7 +9,13 @@ import type {
   PeerStatus,
 } from '../types';
 import { detectDeviceType, formatTimestamp, generateId } from '../utils/format';
-import { loadSavedRooms, notesStorageKey, saveFileToArchive, upsertSavedRoom } from '../utils/storage';
+import {
+  deleteSavedRoom,
+  loadSavedRooms,
+  notesStorageKey,
+  saveFileToArchive,
+  upsertSavedRoom,
+} from '../utils/storage';
 import { DeviceIcon } from './DeviceIcon';
 import { ReplyIcon } from './ReplyIcon';
 
@@ -79,6 +85,11 @@ export function WidgetView({ initialRoomCode, onOpenFullApp }: WidgetViewProps) 
             : n
         )
       );
+    } else if (msg.type === 'room-delete-all') {
+      setNotes([]);
+      setStatusToast('room deleted by owner');
+      void deleteSavedRoom(roomCode);
+      peerRef.current?.disconnect();
     } else if (msg.type === 'notes-sync') {
       setNotes((prev) => {
         const byId = new Map(prev.map((n) => [n.id, n]));
@@ -101,7 +112,7 @@ export function WidgetView({ initialRoomCode, onOpenFullApp }: WidgetViewProps) 
         return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
       });
     }
-  }, []);
+  }, [roomCode]);
 
   useEffect(() => {
     const manager = new PeerManager(roomCode, {

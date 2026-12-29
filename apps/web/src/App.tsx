@@ -9,6 +9,7 @@ import { WidgetView } from './components/WidgetView';
 import { Workspace } from './components/Workspace';
 import { addFriend, friendsPresence } from './p2p/friendsManager';
 import { generateRoomCode, normalizeRoomCode } from './utils/format';
+import { createRoomAsOwner } from './utils/roomGovernance';
 import { loadSavedRooms, saveRoomTitle } from './utils/storage';
 
 interface LaunchIntent {
@@ -57,7 +58,9 @@ function parseLaunchIntent(): LaunchIntent {
   }
 
   if (action === 'new') {
-    return { room: generateRoomCode(), widget: false, sharedDraft: '' };
+    const freshCode = generateRoomCode();
+    createRoomAsOwner(freshCode);
+    return { room: freshCode, widget: false, sharedDraft: '' };
   }
 
   return { room: null, widget: false, sharedDraft: '' };
@@ -96,9 +99,12 @@ export default function App() {
     }
   }, []);
 
-  const handleEnterRoom = (roomCode: string) => {
+  const handleEnterRoom = (roomCode: string, isCreator = false) => {
     const normalized = normalizeRoomCode(roomCode);
     if (normalized.length < 2) return;
+    if (isCreator) {
+      createRoomAsOwner(normalized);
+    }
     setWidgetMode(false);
     updateUrlRoom(normalized);
     setActiveRoom(normalized);

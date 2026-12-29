@@ -76,6 +76,31 @@ export interface DriveSharedFilePayload {
   senderName?: string;
 }
 
+export interface BannedIpEntry {
+  ip: string;
+  peerName?: string;
+  device?: DeviceType;
+  bannedAt: number;
+}
+
+export interface RoomGovernance {
+  roomCode: string;
+  ownerId: string;
+  ownerName?: string;
+  createdAt: number;
+  bannedIps: BannedIpEntry[];
+}
+
+export interface ConnectedPeerInfo {
+  peerId: string;
+  friendId?: string;
+  name?: string;
+  device?: DeviceType;
+  ip?: string;
+  transport: 'p2p' | 'relay';
+  connectedAt: number;
+}
+
 export type NotesAppMessage =
   | { type: 'note-add'; note: NoteRecord }
   | { type: 'note-edit'; id: string; text: string; updatedAt: number }
@@ -86,7 +111,36 @@ export type NotesAppMessage =
   | { type: 'drive-file-shared'; file: DriveSharedFilePayload }
   | { type: 'file-meta'; meta: FileMetaPayload }
   | { type: 'file-resume-req'; id: string; offset: number }
-  | { type: 'file-complete'; id: string };
+  | { type: 'file-complete'; id: string }
+  | {
+      type: 'peer-info';
+      peerId: string;
+      friendId: string;
+      name?: string;
+      device: DeviceType;
+      ip?: string;
+    }
+  | { type: 'room-governance'; governance: RoomGovernance }
+  | {
+      type: 'room-kick';
+      ownerId: string;
+      targetPeerId: string;
+      targetIp?: string;
+      kickedBy?: string;
+    }
+  | {
+      type: 'room-kick-ban';
+      ownerId: string;
+      targetPeerId?: string;
+      targetIp: string;
+      bannedBy?: string;
+    }
+  | {
+      type: 'room-delete-all';
+      ownerId: string;
+      deletedBy?: string;
+      deletedAt: number;
+    };
 
 export type NotesWireMessage =
   | { type: 'hello'; supportsCrypto: boolean }

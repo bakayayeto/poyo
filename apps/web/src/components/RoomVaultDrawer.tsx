@@ -89,6 +89,7 @@ export function RoomVaultDrawer({
     const sorted = [...notes].sort((a, b) => b.createdAt - a.createdAt);
 
     for (const note of sorted) {
+      if (note.deletedForEveryone) continue;
       const matches = note.text.match(URL_FINDER);
       if (!matches) continue;
       for (const rawUrl of matches) {
@@ -111,7 +112,7 @@ export function RoomVaultDrawer({
   const pinnedNotes = useMemo(
     () =>
       notes
-        .filter((n) => n.pinned)
+        .filter((n) => n.pinned && !n.deletedForEveryone)
         .sort((a, b) => b.createdAt - a.createdAt),
     [notes]
   );

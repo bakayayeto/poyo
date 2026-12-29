@@ -45,6 +45,9 @@ export interface NoteRecord {
   senderName?: string;
   parentId?: string;
   replyToAuthor?: string;
+  deletedForEveryone?: boolean;
+  deletedBy?: string;
+  deletedAt?: number;
 }
 
 export interface NoteItem extends NoteRecord {
@@ -77,7 +80,7 @@ export type NotesAppMessage =
   | { type: 'note-add'; note: NoteRecord }
   | { type: 'note-edit'; id: string; text: string; updatedAt: number }
   | { type: 'note-pin'; id: string; pinned: boolean }
-  | { type: 'note-delete'; id: string }
+  | { type: 'note-delete'; id: string; deletedBy?: string; deletedAt?: number }
   | { type: 'notes-sync'; notes: NoteRecord[]; roomTitle?: string }
   | { type: 'room-title'; title: string }
   | { type: 'drive-file-shared'; file: DriveSharedFilePayload }

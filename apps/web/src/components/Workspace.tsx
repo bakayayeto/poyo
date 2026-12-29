@@ -80,6 +80,7 @@ import {
 } from '../utils/storage';
 import { AmbientToggle } from './AmbientToggle';
 import { ArchitecturalField } from './ArchitecturalField';
+import { DeleteNoteModal } from './DeleteNoteModal';
 import { DeviceIcon } from './DeviceIcon';
 import { DriveModal } from './DriveModal';
 import { FriendsModal } from './FriendsModal';
@@ -101,6 +102,34 @@ interface WorkspaceProps {
 
 type MobileTab = 'beam' | 'notes';
 type NoteFilter = 'all' | 'pinned' | 'links' | 'tasks';
+
+function hiddenNotesStorageKey(roomCode: string): string {
+  return `poyo:hidden-notes:${roomCode.trim().toUpperCase()}`;
+}
+
+function loadLocallyHiddenNoteIds(roomCode: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(hiddenNotesStorageKey(roomCode));
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((v): v is string => typeof v === 'string'))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveLocallyHiddenNoteIds(roomCode: string, ids: Set<string>): void {
+  try {
+    localStorage.setItem(
+      hiddenNotesStorageKey(roomCode),
+      JSON.stringify(Array.from(ids).slice(-500))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function loadCachedNotes(roomCode: string): NoteItem[] {
   try {
@@ -256,6 +285,7 @@ export function Workspace({
   } | null>(null);
   const [replyDraft, setReplyDraft] = useState<string>('');
   const [expandedThreads, setExpandedThreads] = useState<Set<string>>(() => new Set());
+  const [deleteConfirmNote, setDeleteConfirmNote] = useState<NoteItem | null>(null);
   const [copiedNoteId, setCopiedNoteId] = useState<string | null>(null);
   const [copiedRoom, setCopiedRoom] = useState<boolean>(false);
   const [clipboardError, setClipboardError] = useState<boolean>(false);
@@ -272,6 +302,7 @@ export function Workspace({
   const driveLoadedRef = useRef<boolean>(false);
   const unreadCountRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
+  const locallyHiddenIdsRef = useRef<Set<string>>(loadLocallyHiddenNoteIds(roomCode));
 
   notesRef.current = notes;
   roomTitleRef.current = roomTitle;
@@ -457,10 +488,12 @@ export function Workspace({
   useEffect(() => {
     if (notes.length === 0 && transfers.length === 0 && !roomTitle) return;
 
-    const latestNote = notes[0];
+    const latestNote = notes.find((n) => !n.deletedForEveryone) ?? notes[0];
     const latestFile = transfers[transfers.length - 1];
     const lastPreview = latestNote
-      ? latestNote.text.replace(/\s+/g, ' ').slice(0, 72)
+      ? latestNote.deletedForEveryone
+        ? 'deleted a message'
+        : latestNote.text.replace(/\s+/g, ' ').slice(0, 72)
       : latestFile
         ? latestFile.name
         : '';
@@ -499,11 +532,30 @@ export function Workspace({
             const byId = new Map<string, NoteItem>();
             for (const n of prev) byId.set(n.id, n);
             for (const rn of remotePayload.notes) {
+              if (locallyHiddenIdsRef.current.has(rn.id)) continue;
               const existing = byId.get(rn.id);
               if (!existing) {
                 byId.set(rn.id, { ...rn, sender: 'peer' });
-              } else if ((rn.updatedAt ?? 0) > (existing.updatedAt ?? 0)) {
-                byId.set(rn.id, { ...existing, text: rn.text, updatedAt: rn.updatedAt, pinned: rn.pinned });
+              } else if (rn.deletedForEveryone && !existing.deletedForEveryone) {
+                byId.set(rn.id, {
+                  ...existing,
+                  text: '',
+                  pinned: false,
+                  deletedForEveryone: true,
+                  deletedBy: rn.deletedBy,
+                  deletedAt: rn.deletedAt,
+                  updatedAt: rn.updatedAt ?? rn.deletedAt ?? Date.now(),
+                });
+              } else if (
+                !existing.deletedForEveryone &&
+                (rn.updatedAt ?? 0) > (existing.updatedAt ?? 0)
+              ) {
+                byId.set(rn.id, {
+                  ...existing,
+                  text: rn.text,
+                  updatedAt: rn.updatedAt,
+                  pinned: rn.pinned,
+                });
               }
             }
             return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
@@ -569,7 +621,7 @@ export function Workspace({
 
     const timer = window.setTimeout(() => {
       const records: NoteRecord[] = notes.map(
-        ({ id, text, createdAt, updatedAt, pinned, device, senderName, parentId, replyToAuthor }) => ({
+        ({
           id,
           text,
           createdAt,
@@ -579,6 +631,22 @@ export function Workspace({
           senderName,
           parentId,
           replyToAuthor,
+          deletedForEveryone,
+          deletedBy,
+          deletedAt,
+        }) => ({
+          id,
+          text,
+          createdAt,
+          updatedAt,
+          pinned,
+          device,
+          senderName,
+          parentId,
+          replyToAuthor,
+          deletedForEveryone,
+          deletedBy,
+          deletedAt,
         })
       );
       void saveDriveNotes(roomCode, records, roomTitle || undefined).catch(() => undefined);
@@ -711,7 +779,24 @@ export function Workspace({
           break;
         }
         case 'note-delete': {
-          setNotes((prev) => prev.filter((n) => n.id !== msg.id));
+          const deletedAt = msg.deletedAt ?? Date.now();
+          setNotes((prev) =>
+            prev.map((n) =>
+              n.id === msg.id
+                ? {
+                    ...n,
+                    text: '',
+                    pinned: false,
+                    deletedForEveryone: true,
+                    deletedBy: msg.deletedBy,
+                    deletedAt,
+                    updatedAt: deletedAt,
+                  }
+                : n
+            )
+          );
+          setEditingNoteId((curr) => (curr === msg.id ? null : curr));
+          setReplyTarget((curr) => (curr && curr.parentId === msg.id ? null : curr));
           break;
         }
         case 'room-title': {
@@ -769,10 +854,24 @@ export function Workspace({
               byId.set(item.id, item);
             }
             for (const incoming of msg.notes) {
+              if (locallyHiddenIdsRef.current.has(incoming.id)) continue;
               const existing = byId.get(incoming.id);
               if (!existing) {
                 byId.set(incoming.id, { ...incoming, sender: 'peer' });
-              } else if ((incoming.updatedAt ?? 0) > (existing.updatedAt ?? 0)) {
+              } else if (incoming.deletedForEveryone && !existing.deletedForEveryone) {
+                byId.set(incoming.id, {
+                  ...existing,
+                  text: '',
+                  pinned: false,
+                  deletedForEveryone: true,
+                  deletedBy: incoming.deletedBy,
+                  deletedAt: incoming.deletedAt,
+                  updatedAt: incoming.updatedAt ?? incoming.deletedAt ?? Date.now(),
+                });
+              } else if (
+                !existing.deletedForEveryone &&
+                (incoming.updatedAt ?? 0) > (existing.updatedAt ?? 0)
+              ) {
                 byId.set(incoming.id, {
                   ...existing,
                   text: incoming.text,
@@ -973,7 +1072,7 @@ export function Workspace({
     if (notesRef.current.length === 0 && !roomTitleRef.current) return;
 
     const payload: NoteRecord[] = notesRef.current.map(
-      ({ id, text, createdAt, updatedAt, pinned, device, senderName, parentId, replyToAuthor }) => ({
+      ({
         id,
         text,
         createdAt,
@@ -983,6 +1082,22 @@ export function Workspace({
         senderName,
         parentId,
         replyToAuthor,
+        deletedForEveryone,
+        deletedBy,
+        deletedAt,
+      }) => ({
+        id,
+        text,
+        createdAt,
+        updatedAt,
+        pinned,
+        device,
+        senderName,
+        parentId,
+        replyToAuthor,
+        deletedForEveryone,
+        deletedBy,
+        deletedAt,
       })
     );
 
@@ -1364,10 +1479,59 @@ export function Workspace({
     });
   };
 
-  const handleDeleteNote = (id: string) => {
-    setNotes((prev) => prev.filter((n) => n.id !== id));
-    setReplyTarget((curr) => (curr && curr.parentId === id ? null : curr));
-    void peerRef.current?.sendNotesAppMessage({ type: 'note-delete', id });
+  const handleDeleteForSelf = (note: NoteItem) => {
+    locallyHiddenIdsRef.current.add(note.id);
+    saveLocallyHiddenNoteIds(roomCode, locallyHiddenIdsRef.current);
+    setNotes((prev) => prev.filter((n) => n.id !== note.id));
+    setEditingNoteId((curr) => (curr === note.id ? null : curr));
+    setReplyTarget((curr) => (curr && curr.parentId === note.id ? null : curr));
+    setDeleteConfirmNote(null);
+  };
+
+  const handleDeleteForEveryone = (note: NoteItem) => {
+    const deletedAt = Date.now();
+    const deletedBy = getCustomDisplayName();
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.id === note.id
+          ? {
+              ...n,
+              text: '',
+              pinned: false,
+              deletedForEveryone: true,
+              deletedBy,
+              deletedAt,
+              updatedAt: deletedAt,
+            }
+          : n
+      )
+    );
+    setEditingNoteId((curr) => (curr === note.id ? null : curr));
+    setReplyTarget((curr) => (curr && curr.parentId === note.id ? null : curr));
+    setDeleteConfirmNote(null);
+
+    const msg: NotesAppMessage = {
+      type: 'note-delete',
+      id: note.id,
+      deletedBy,
+      deletedAt,
+    };
+    if (isOffline || peerStatus !== 'connected') {
+      enqueueOutbox(roomCode, {
+        id: `del-${note.id}`,
+        message: msg,
+        queuedAt: deletedAt,
+      });
+    }
+    void peerRef.current?.sendNotesAppMessage(msg);
+  };
+
+  const handleRequestDeleteNote = (note: NoteItem) => {
+    if (note.deletedForEveryone) {
+      handleDeleteForSelf(note);
+      return;
+    }
+    setDeleteConfirmNote(note);
   };
 
   const handleExportMarkdown = () => {
@@ -1394,7 +1558,8 @@ export function Workspace({
         const dev = n.device ? ` (${n.device})` : '';
         const pin = n.pinned ? ' [pinned]' : '';
         const author = n.sender === 'you' ? 'you' : n.senderName || 'peer';
-        let block = `### ${ts} · ${author}${dev}${pin}\n\n${n.text}\n`;
+        const content = n.deletedForEveryone ? '*(deleted a message)*' : n.text;
+        let block = `### ${ts} · ${author}${dev}${pin}\n\n${content}\n`;
 
         const replies = (repliesMap.get(n.id) ?? []).sort(
           (a, b) => a.createdAt - b.createdAt
@@ -1405,7 +1570,8 @@ export function Workspace({
               const rTs = new Date(r.createdAt).toLocaleString();
               const rDev = r.device ? ` (${r.device})` : '';
               const rAuthor = r.sender === 'you' ? 'you' : r.senderName || 'peer';
-              const quotedText = r.text
+              const rContent = r.deletedForEveryone ? '*(deleted a message)*' : r.text;
+              const quotedText = rContent
                 .split('\n')
                 .map((line) => `> ${line}`)
                 .join('\n');
@@ -1512,6 +1678,7 @@ export function Workspace({
   const threadedNotes = useMemo(() => {
     const q = noteQuery.trim().toLowerCase();
     const matchesNote = (note: NoteItem) => {
+      if (note.deletedForEveryone) return false;
       if (noteFilter === 'pinned' && !note.pinned) return false;
       if (noteFilter === 'links' && !hasLinks(note.text)) return false;
       if (noteFilter === 'tasks' && !hasChecklist(note.text)) return false;
@@ -2403,8 +2570,8 @@ export function Workspace({
                               · queued
                             </span>
                           )}
-                          {note.updatedAt && <span>· edited</span>}
-                          {note.pinned && (
+                          {!note.deletedForEveryone && note.updatedAt && <span>· edited</span>}
+                          {!note.deletedForEveryone && note.pinned && (
                             <>
                               <span>·</span>
                               <span className="text-[#141413]">pinned</span>
@@ -2413,59 +2580,68 @@ export function Workspace({
                         </div>
 
                         <div className="flex items-center gap-3 text-[#141413] shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleStartReply(note)}
-                            title="Reply with a submessage"
-                            className={`inline-flex items-center gap-1 hover:underline underline-offset-4 cursor-pointer ${
-                              isReplyingHere
-                                ? 'text-[#141413] underline'
-                                : 'text-[#6b6b66] hover:text-[#141413]'
-                            }`}
-                          >
-                            <ReplyIcon
-                              className="w-2.5 h-2.5"
-                              title="Reply to this message"
-                            />
-                            <span>reply</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyNote(note)}
-                            className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
-                          >
-                            {copiedNoteId === note.id ? 'copied' : 'copy'}
-                          </button>
-                          {canWebShare && (
-                            <button
-                              type="button"
-                              onClick={() => void handleShareNote(note)}
-                              className="sm:hidden text-[#6b6b66] hover:text-[#141413] cursor-pointer"
-                            >
-                              share
-                            </button>
+                          {!note.deletedForEveryone && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleStartReply(note)}
+                                title="Reply with a submessage"
+                                className={`inline-flex items-center gap-1 hover:underline underline-offset-4 cursor-pointer ${
+                                  isReplyingHere
+                                    ? 'text-[#141413] underline'
+                                    : 'text-[#6b6b66] hover:text-[#141413]'
+                                }`}
+                              >
+                                <ReplyIcon
+                                  className="w-2.5 h-2.5"
+                                  title="Reply to this message"
+                                />
+                                <span>reply</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyNote(note)}
+                                className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                              >
+                                {copiedNoteId === note.id ? 'copied' : 'copy'}
+                              </button>
+                              {canWebShare && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleShareNote(note)}
+                                  className="sm:hidden text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                                >
+                                  share
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  isEditing
+                                    ? setEditingNoteId(null)
+                                    : handleStartEditNote(note)
+                                }
+                                className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                              >
+                                {isEditing ? 'cancel' : 'edit'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePin(note)}
+                                className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                              >
+                                {note.pinned ? 'unpin' : 'pin'}
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"
-                            onClick={() =>
-                              isEditing
-                                ? setEditingNoteId(null)
-                                : handleStartEditNote(note)
+                            onClick={() => handleRequestDeleteNote(note)}
+                            title={
+                              note.deletedForEveryone
+                                ? 'Remove deleted placeholder from your view'
+                                : 'Delete message'
                             }
-                            className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
-                          >
-                            {isEditing ? 'cancel' : 'edit'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleTogglePin(note)}
-                            className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
-                          >
-                            {note.pinned ? 'unpin' : 'pin'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteNote(note.id)}
                             aria-label="Delete note"
                             className="text-[#6b6b66] hover:text-[#141413] cursor-pointer px-0.5"
                           >
@@ -2474,7 +2650,14 @@ export function Workspace({
                         </div>
                       </div>
 
-                      {isEditing ? (
+                      {note.deletedForEveryone ? (
+                        <p className="font-mono text-xs italic text-[#6b6b66]">
+                          deleted a message
+                          {note.deletedBy && note.deletedBy !== parentAuthor
+                            ? ` · by ${note.deletedBy}`
+                            : ''}
+                        </p>
+                      ) : isEditing ? (
                         <div className="space-y-2">
                           <textarea
                             value={editNoteDraft}
@@ -2585,8 +2768,10 @@ export function Workspace({
                                             · queued
                                           </span>
                                         )}
-                                        {reply.updatedAt && <span>· edited</span>}
-                                        {reply.pinned && (
+                                        {!reply.deletedForEveryone && reply.updatedAt && (
+                                          <span>· edited</span>
+                                        )}
+                                        {!reply.deletedForEveryone && reply.pinned && (
                                           <>
                                             <span>·</span>
                                             <span className="text-[#141413]">pinned</span>
@@ -2595,41 +2780,50 @@ export function Workspace({
                                       </div>
 
                                       <div className="flex items-center gap-2.5 text-[#141413] shrink-0">
+                                        {!reply.deletedForEveryone && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleStartReply(reply)}
+                                              className="text-[#6b6b66] hover:text-[#141413] hover:underline underline-offset-4 cursor-pointer"
+                                            >
+                                              reply
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => void handleCopyNote(reply)}
+                                              className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                                            >
+                                              {copiedNoteId === reply.id ? 'copied' : 'copy'}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                isEditingReply
+                                                  ? setEditingNoteId(null)
+                                                  : handleStartEditNote(reply)
+                                              }
+                                              className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                                            >
+                                              {isEditingReply ? 'cancel' : 'edit'}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleTogglePin(reply)}
+                                              className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                                            >
+                                              {reply.pinned ? 'unpin' : 'pin'}
+                                            </button>
+                                          </>
+                                        )}
                                         <button
                                           type="button"
-                                          onClick={() => handleStartReply(reply)}
-                                          className="text-[#6b6b66] hover:text-[#141413] hover:underline underline-offset-4 cursor-pointer"
-                                        >
-                                          reply
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleCopyNote(reply)}
-                                          className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
-                                        >
-                                          {copiedNoteId === reply.id ? 'copied' : 'copy'}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            isEditingReply
-                                              ? setEditingNoteId(null)
-                                              : handleStartEditNote(reply)
+                                          onClick={() => handleRequestDeleteNote(reply)}
+                                          title={
+                                            reply.deletedForEveryone
+                                              ? 'Remove deleted placeholder from your view'
+                                              : 'Delete reply'
                                           }
-                                          className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
-                                        >
-                                          {isEditingReply ? 'cancel' : 'edit'}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleTogglePin(reply)}
-                                          className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
-                                        >
-                                          {reply.pinned ? 'unpin' : 'pin'}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleDeleteNote(reply.id)}
                                           aria-label="Delete reply"
                                           className="text-[#6b6b66] hover:text-[#141413] cursor-pointer px-0.5"
                                         >
@@ -2638,7 +2832,14 @@ export function Workspace({
                                       </div>
                                     </div>
 
-                                    {isEditingReply ? (
+                                    {reply.deletedForEveryone ? (
+                                      <p className="font-mono text-xs italic text-[#6b6b66]">
+                                        deleted a message
+                                        {reply.deletedBy && reply.deletedBy !== replyAuthor
+                                          ? ` · by ${reply.deletedBy}`
+                                          : ''}
+                                      </p>
+                                    ) : isEditingReply ? (
                                       <div className="space-y-2">
                                         <textarea
                                           value={editNoteDraft}
@@ -2842,6 +3043,12 @@ export function Workspace({
           if (target) setPreviewFileId(target.item.id);
         }}
         onClose={() => setPreviewFileId(null)}
+      />
+      <DeleteNoteModal
+        note={deleteConfirmNote}
+        onClose={() => setDeleteConfirmNote(null)}
+        onDeleteForEveryone={handleDeleteForEveryone}
+        onDeleteForSelf={handleDeleteForSelf}
       />
     </div>
   );

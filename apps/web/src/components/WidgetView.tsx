@@ -62,11 +62,41 @@ export function WidgetView({ initialRoomCode, onOpenFullApp }: WidgetViewProps) 
           ? prev
           : [{ ...msg.note, sender: 'peer' }, ...prev]
       );
+    } else if (msg.type === 'note-delete') {
+      const deletedAt = msg.deletedAt ?? Date.now();
+      setNotes((prev) =>
+        prev.map((n) =>
+          n.id === msg.id
+            ? {
+                ...n,
+                text: '',
+                pinned: false,
+                deletedForEveryone: true,
+                deletedBy: msg.deletedBy,
+                deletedAt,
+                updatedAt: deletedAt,
+              }
+            : n
+        )
+      );
     } else if (msg.type === 'notes-sync') {
       setNotes((prev) => {
         const byId = new Map(prev.map((n) => [n.id, n]));
         for (const n of msg.notes) {
-          if (!byId.has(n.id)) byId.set(n.id, { ...n, sender: 'peer' });
+          const existing = byId.get(n.id);
+          if (!existing) {
+            byId.set(n.id, { ...n, sender: 'peer' });
+          } else if (n.deletedForEveryone && !existing.deletedForEveryone) {
+            byId.set(n.id, {
+              ...existing,
+              text: '',
+              pinned: false,
+              deletedForEveryone: true,
+              deletedBy: n.deletedBy,
+              deletedAt: n.deletedAt,
+              updatedAt: n.updatedAt ?? n.deletedAt ?? Date.now(),
+            });
+          }
         }
         return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
       });
@@ -281,9 +311,15 @@ export function WidgetView({ initialRoomCode, onOpenFullApp }: WidgetViewProps) 
                     {n.sender === 'you' ? 'you' : n.senderName || 'peer'}
                   </span>
                 </div>
-                <p className="mt-1 text-xs text-[#141413] line-clamp-2 break-words">
-                  {n.text}
-                </p>
+                {n.deletedForEveryone ? (
+                  <p className="mt-1 font-mono text-[11px] italic text-[#6b6b66]">
+                    deleted a message
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs text-[#141413] line-clamp-2 break-words">
+                    {n.text}
+                  </p>
+                )}
               </li>
             ))}
           </ul>

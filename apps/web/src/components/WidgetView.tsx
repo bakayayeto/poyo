@@ -11,6 +11,7 @@ import type {
 import { detectDeviceType, formatTimestamp, generateId } from '../utils/format';
 import { loadSavedRooms, notesStorageKey, saveFileToArchive, upsertSavedRoom } from '../utils/storage';
 import { DeviceIcon } from './DeviceIcon';
+import { ReplyIcon } from './ReplyIcon';
 
 interface WidgetViewProps {
   initialRoomCode: string;
@@ -270,6 +271,9 @@ export function WidgetView({ initialRoomCode, onOpenFullApp }: WidgetViewProps) 
                 className="px-3.5 py-2.5 border-b border-[rgba(20,20,19,0.2)]"
               >
                 <div className="flex items-center gap-1.5 font-mono text-[10px] tabular text-[#6b6b66]">
+                  {n.parentId && (
+                    <ReplyIcon className="w-2.5 h-2.5 text-[#141413]" title="Reply submessage" />
+                  )}
                   <span>{formatTimestamp(n.createdAt)}</span>
                   <span>·</span>
                   <DeviceIcon device={n.device} className="w-2.5 h-2.5" />

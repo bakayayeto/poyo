@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { FileTransferItem, NoteItem } from '../types';
 import { formatBytes, formatIndex, formatTimestamp } from '../utils/format';
 import { DeviceIcon } from './DeviceIcon';
+import { ReplyIcon } from './ReplyIcon';
 
 export type VaultTab = 'media' | 'files' | 'links' | 'pinned';
 
@@ -405,6 +406,9 @@ export function RoomVaultDrawer({
                   >
                     <div className="flex items-center justify-between gap-2 font-mono text-[10px] tabular text-[#6b6b66] mb-1.5">
                       <div className="flex items-center gap-1.5">
+                        {note.parentId && (
+                          <ReplyIcon className="w-2.5 h-2.5 text-[#141413]" title="Reply submessage" />
+                        )}
                         <span>{formatTimestamp(note.createdAt)}</span>
                         <span>·</span>
                         <DeviceIcon device={note.device} className="w-2.5 h-2.5" />

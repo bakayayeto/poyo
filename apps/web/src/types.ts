@@ -43,6 +43,8 @@ export interface NoteRecord {
   pinned: boolean;
   device?: DeviceType;
   senderName?: string;
+  parentId?: string;
+  replyToAuthor?: string;
 }
 
 export interface NoteItem extends NoteRecord {

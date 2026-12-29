@@ -87,6 +87,7 @@ import { InstallModal } from './InstallModal';
 import { LiveCameraModal } from './LiveCameraModal';
 import { LivePhotoPreview } from './LivePhotoPreview';
 import { MediaPreviewModal, type PreviewEntry } from './MediaPreviewModal';
+import { ReplyIcon } from './ReplyIcon';
 import { hasChecklist, hasLinks, NoteBody, toggleChecklistInText } from './NoteBody';
 import { RoomQrModal } from './RoomQrModal';
 import { RoomVaultDrawer } from './RoomVaultDrawer';
@@ -249,6 +250,12 @@ export function Workspace({
   const [noteFilter, setNoteFilter] = useState<NoteFilter>('all');
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editNoteDraft, setEditNoteDraft] = useState<string>('');
+  const [replyTarget, setReplyTarget] = useState<{
+    parentId: string;
+    replyToAuthor: string;
+  } | null>(null);
+  const [replyDraft, setReplyDraft] = useState<string>('');
+  const [expandedThreads, setExpandedThreads] = useState<Set<string>>(() => new Set());
   const [copiedNoteId, setCopiedNoteId] = useState<string | null>(null);
   const [copiedRoom, setCopiedRoom] = useState<boolean>(false);
   const [clipboardError, setClipboardError] = useState<boolean>(false);
@@ -562,7 +569,7 @@ export function Workspace({
 
     const timer = window.setTimeout(() => {
       const records: NoteRecord[] = notes.map(
-        ({ id, text, createdAt, updatedAt, pinned, device, senderName }) => ({
+        ({ id, text, createdAt, updatedAt, pinned, device, senderName, parentId, replyToAuthor }) => ({
           id,
           text,
           createdAt,
@@ -570,6 +577,8 @@ export function Workspace({
           pinned,
           device,
           senderName,
+          parentId,
+          replyToAuthor,
         })
       );
       void saveDriveNotes(roomCode, records, roomTitle || undefined).catch(() => undefined);
@@ -664,13 +673,25 @@ export function Workspace({
         case 'note-add': {
           setNotes((prev) => {
             if (prev.some((n) => n.id === msg.note.id)) return prev;
-            const authorPrefix = msg.note.senderName ? `${msg.note.senderName}: ` : '';
-            triggerIncomingAlert(
-              'note',
-              `${authorPrefix}${msg.note.text.replace(/\s+/g, ' ').slice(0, 80)}`
-            );
+            const snippet = msg.note.text.replace(/\s+/g, ' ').slice(0, 80);
+            if (msg.note.parentId) {
+              const replier = msg.note.senderName || 'peer';
+              triggerIncomingAlert('note', `${replier} replied: ${snippet}`);
+            } else {
+              const authorPrefix = msg.note.senderName ? `${msg.note.senderName}: ` : '';
+              triggerIncomingAlert('note', `${authorPrefix}${snippet}`);
+            }
             return [{ ...msg.note, sender: 'peer' }, ...prev];
           });
+          if (msg.note.parentId) {
+            const targetParentId = msg.note.parentId;
+            setExpandedThreads((prev) => {
+              if (prev.has(targetParentId)) return prev;
+              const next = new Set(prev);
+              next.add(targetParentId);
+              return next;
+            });
+          }
           break;
         }
         case 'note-edit': {
@@ -952,7 +973,7 @@ export function Workspace({
     if (notesRef.current.length === 0 && !roomTitleRef.current) return;
 
     const payload: NoteRecord[] = notesRef.current.map(
-      ({ id, text, createdAt, updatedAt, pinned, device, senderName }) => ({
+      ({ id, text, createdAt, updatedAt, pinned, device, senderName, parentId, replyToAuthor }) => ({
         id,
         text,
         createdAt,
@@ -960,6 +981,8 @@ export function Workspace({
         pinned,
         device,
         senderName,
+        parentId,
+        replyToAuthor,
       })
     );
 
@@ -1280,22 +1303,118 @@ export function Workspace({
     });
   };
 
+  const handleStartReply = (note: NoteItem) => {
+    const rootParentId = note.parentId ?? note.id;
+    const replyToAuthor =
+      note.sender === 'you'
+        ? getCustomDisplayName() || 'you'
+        : note.senderName || 'peer';
+
+    setReplyTarget((curr) =>
+      curr && curr.parentId === rootParentId && curr.replyToAuthor === replyToAuthor
+        ? null
+        : { parentId: rootParentId, replyToAuthor }
+    );
+    setReplyDraft('');
+    setExpandedThreads((prev) => {
+      if (prev.has(rootParentId)) return prev;
+      const next = new Set(prev);
+      next.add(rootParentId);
+      return next;
+    });
+  };
+
+  const handleSendReply = () => {
+    if (!replyTarget) return;
+    const text = replyDraft.trim();
+    if (!text) return;
+
+    const record: NoteRecord = {
+      id: generateId(),
+      text,
+      createdAt: Date.now(),
+      pinned: false,
+      device: localDevice,
+      senderName: getCustomDisplayName(),
+      parentId: replyTarget.parentId,
+      replyToAuthor: replyTarget.replyToAuthor,
+    };
+
+    setNotes((prev) => [{ ...record, sender: 'you' }, ...prev]);
+    setReplyDraft('');
+    setReplyTarget(null);
+    poyoSound.playEvent('note');
+    const msg: NotesAppMessage = { type: 'note-add', note: record };
+    if (isOffline || peerStatus !== 'connected') {
+      enqueueOutbox(roomCode, { id: record.id, message: msg, queuedAt: Date.now() });
+      setQueuedNoteIds((prev) => new Set(prev).add(record.id));
+    }
+    void peerRef.current?.sendNotesAppMessage(msg);
+  };
+
+  const handleToggleThreadExpanded = (parentId: string) => {
+    setExpandedThreads((prev) => {
+      const next = new Set(prev);
+      if (next.has(parentId)) {
+        next.delete(parentId);
+      } else {
+        next.add(parentId);
+      }
+      return next;
+    });
+  };
+
   const handleDeleteNote = (id: string) => {
     setNotes((prev) => prev.filter((n) => n.id !== id));
+    setReplyTarget((curr) => (curr && curr.parentId === id ? null : curr));
     void peerRef.current?.sendNotesAppMessage({ type: 'note-delete', id });
   };
 
   const handleExportMarkdown = () => {
     if (notes.length === 0) return;
     const header = `# poyo · ${roomCode}${roomTitle ? ` — ${roomTitle}` : ''}\n\n`;
-    const body = [...notes]
+    const byId = new Map(notes.map((n) => [n.id, n]));
+    const repliesMap = new Map<string, NoteItem[]>();
+    const topLevel: NoteItem[] = [];
+
+    for (const n of notes) {
+      if (n.parentId && byId.has(n.parentId)) {
+        const list = repliesMap.get(n.parentId) ?? [];
+        list.push(n);
+        repliesMap.set(n.parentId, list);
+      } else {
+        topLevel.push(n);
+      }
+    }
+
+    const body = [...topLevel]
       .sort((a, b) => a.createdAt - b.createdAt)
       .map((n) => {
         const ts = new Date(n.createdAt).toLocaleString();
         const dev = n.device ? ` (${n.device})` : '';
         const pin = n.pinned ? ' [pinned]' : '';
         const author = n.sender === 'you' ? 'you' : n.senderName || 'peer';
-        return `### ${ts} · ${author}${dev}${pin}\n\n${n.text}\n`;
+        let block = `### ${ts} · ${author}${dev}${pin}\n\n${n.text}\n`;
+
+        const replies = (repliesMap.get(n.id) ?? []).sort(
+          (a, b) => a.createdAt - b.createdAt
+        );
+        if (replies.length > 0) {
+          const replyLines = replies
+            .map((r) => {
+              const rTs = new Date(r.createdAt).toLocaleString();
+              const rDev = r.device ? ` (${r.device})` : '';
+              const rAuthor = r.sender === 'you' ? 'you' : r.senderName || 'peer';
+              const quotedText = r.text
+                .split('\n')
+                .map((line) => `> ${line}`)
+                .join('\n');
+              return `> ↳ **${rAuthor}**${rDev} · ${rTs}\n${quotedText}`;
+            })
+            .join('\n>\n');
+          block += `\n${replyLines}\n`;
+        }
+        return block;
       })
       .join('\n---\n\n');
 
@@ -1388,21 +1507,73 @@ export function Workspace({
     return previewEntries.findIndex((entry) => entry.item.id === previewFileId);
   }, [previewEntries, previewFileId]);
 
-  const filteredNotes = useMemo(() => {
+  const hasActiveNoteFilter = noteFilter !== 'all' || noteQuery.trim().length > 0;
+
+  const threadedNotes = useMemo(() => {
     const q = noteQuery.trim().toLowerCase();
-    return [...notes]
-      .filter((note) => {
-        if (noteFilter === 'pinned' && !note.pinned) return false;
-        if (noteFilter === 'links' && !hasLinks(note.text)) return false;
-        if (noteFilter === 'tasks' && !hasChecklist(note.text)) return false;
-        if (q && !note.text.toLowerCase().includes(q)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-        return b.createdAt - a.createdAt;
-      });
-  }, [notes, noteFilter, noteQuery]);
+    const matchesNote = (note: NoteItem) => {
+      if (noteFilter === 'pinned' && !note.pinned) return false;
+      if (noteFilter === 'links' && !hasLinks(note.text)) return false;
+      if (noteFilter === 'tasks' && !hasChecklist(note.text)) return false;
+      if (q) {
+        const textMatch = note.text.toLowerCase().includes(q);
+        const authorMatch = (note.senderName ?? '').toLowerCase().includes(q);
+        if (!textMatch && !authorMatch) return false;
+      }
+      return true;
+    };
+
+    const byId = new Map<string, NoteItem>();
+    for (const n of notes) byId.set(n.id, n);
+
+    const repliesByParent = new Map<string, NoteItem[]>();
+    const topLevel: Array<{ note: NoteItem; isOrphanReply: boolean }> = [];
+
+    for (const n of notes) {
+      if (n.parentId && byId.has(n.parentId)) {
+        const list = repliesByParent.get(n.parentId) ?? [];
+        list.push(n);
+        repliesByParent.set(n.parentId, list);
+      } else {
+        topLevel.push({ note: n, isOrphanReply: Boolean(n.parentId) });
+      }
+    }
+
+    const result: Array<{
+      note: NoteItem;
+      replies: NoteItem[];
+      isOrphanReply: boolean;
+    }> = [];
+
+    for (const entry of topLevel) {
+      const allReplies = (repliesByParent.get(entry.note.id) ?? []).sort(
+        (a, b) => a.createdAt - b.createdAt
+      );
+      if (!hasActiveNoteFilter) {
+        result.push({
+          note: entry.note,
+          replies: allReplies,
+          isOrphanReply: entry.isOrphanReply,
+        });
+        continue;
+      }
+
+      const parentMatches = matchesNote(entry.note);
+      const matchingReplies = allReplies.filter(matchesNote);
+      if (parentMatches || matchingReplies.length > 0) {
+        result.push({
+          note: entry.note,
+          replies: parentMatches ? allReplies : matchingReplies,
+          isOrphanReply: entry.isOrphanReply,
+        });
+      }
+    }
+
+    return result.sort((a, b) => {
+      if (a.note.pinned !== b.note.pinned) return a.note.pinned ? -1 : 1;
+      return b.note.createdAt - a.note.createdAt;
+    });
+  }, [notes, noteFilter, noteQuery, hasActiveNoteFilter]);
 
   return (
     <div
@@ -2164,7 +2335,7 @@ export function Workspace({
                   no notes yet · ctrl+enter to send
                 </p>
               </div>
-            ) : filteredNotes.length === 0 ? (
+            ) : threadedNotes.length === 0 ? (
               <div className="h-full flex items-center justify-center px-6">
                 <p className="font-mono text-xs text-[#6b6b66]">
                   no matching notes
@@ -2172,21 +2343,61 @@ export function Workspace({
               </div>
             ) : (
               <ul>
-                {filteredNotes.map((note) => {
+                {threadedNotes.map(({ note, replies, isOrphanReply }) => {
                   const isEditing = editingNoteId === note.id;
+                  const isReplyingHere = replyTarget?.parentId === note.id;
+                  const isExpanded =
+                    expandedThreads.has(note.id) || hasActiveNoteFilter || isReplyingHere;
+                  const collapsedCount =
+                    !isExpanded && replies.length > 3 ? replies.length - 2 : 0;
+                  const visibleReplies =
+                    collapsedCount > 0 ? replies.slice(replies.length - 2) : replies;
+                  const parentAuthor =
+                    note.sender === 'you' ? 'you' : note.senderName || 'peer';
+
                   return (
                     <li
                       key={note.id}
                       className="px-4 md:px-6 py-4 border-b border-[rgba(20,20,19,0.2)]"
                     >
                       <div className="flex items-center justify-between gap-4 mb-2 font-mono text-[11px] tabular">
-                        <div className="flex items-center gap-2 text-[#6b6b66]">
+                        <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-[#6b6b66]">
+                          {isOrphanReply && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[#141413]"
+                              title="Reply to a deleted message"
+                            >
+                              <ReplyIcon className="w-3 h-3" title="Reply to a deleted message" />
+                              <span>reply</span>
+                              <span className="text-[#6b6b66]">·</span>
+                            </span>
+                          )}
                           <span>{formatTimestamp(note.createdAt)}</span>
                           <span>·</span>
                           <DeviceIcon device={note.device} />
-                          <span className="text-[#141413]">
-                            {note.sender === 'you' ? 'you' : note.senderName || 'peer'}
-                          </span>
+                          <span className="text-[#141413]">{parentAuthor}</span>
+                          {replies.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleThreadExpanded(note.id)}
+                              title={
+                                replies.length === 1
+                                  ? '1 reply to this message'
+                                  : `${replies.length} replies to this message`
+                              }
+                              className="inline-flex items-center gap-1 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                            >
+                              <span>·</span>
+                              <ReplyIcon
+                                className="w-2.5 h-2.5"
+                                title="Replies to this message"
+                              />
+                              <span>
+                                {replies.length}{' '}
+                                {replies.length === 1 ? 'reply' : 'replies'}
+                              </span>
+                            </button>
+                          )}
                           {queuedNoteIds.has(note.id) && (
                             <span title="Saved in offline outbox — will auto-send when peer/signal returns">
                               · queued
@@ -2201,7 +2412,23 @@ export function Workspace({
                           )}
                         </div>
 
-                        <div className="flex items-center gap-3 text-[#141413]">
+                        <div className="flex items-center gap-3 text-[#141413] shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleStartReply(note)}
+                            title="Reply with a submessage"
+                            className={`inline-flex items-center gap-1 hover:underline underline-offset-4 cursor-pointer ${
+                              isReplyingHere
+                                ? 'text-[#141413] underline'
+                                : 'text-[#6b6b66] hover:text-[#141413]'
+                            }`}
+                          >
+                            <ReplyIcon
+                              className="w-2.5 h-2.5"
+                              title="Reply to this message"
+                            />
+                            <span>reply</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => void handleCopyNote(note)}
@@ -2288,6 +2515,245 @@ export function Workspace({
                             handleToggleChecklist(note, lineIndex)
                           }
                         />
+                      )}
+
+                      {/* Threaded Submessages (Replies) & Inline Reply Composer */}
+                      {(replies.length > 0 || isReplyingHere) && (
+                        <div className="mt-3 ml-1.5 sm:ml-2.5 pl-3 sm:pl-4 border-l border-[rgba(20,20,19,0.28)]">
+                          {collapsedCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleThreadExpanded(note.id)}
+                              className="mb-2 inline-flex items-center gap-1.5 font-mono text-[11px] text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                            >
+                              <ReplyIcon className="w-2.5 h-2.5" title="Show earlier replies" />
+                              <span>
+                                view {collapsedCount} earlier{' '}
+                                {collapsedCount === 1 ? 'reply' : 'replies'}
+                              </span>
+                            </button>
+                          )}
+
+                          {!hasActiveNoteFilter && isExpanded && replies.length > 3 && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleThreadExpanded(note.id)}
+                              className="mb-2 inline-flex items-center gap-1.5 font-mono text-[11px] text-[#6b6b66] hover:text-[#141413] underline underline-offset-4 cursor-pointer"
+                            >
+                              <span>hide earlier replies</span>
+                            </button>
+                          )}
+
+                          {visibleReplies.length > 0 && (
+                            <ul className="divide-y divide-[rgba(20,20,19,0.12)]">
+                              {visibleReplies.map((reply) => {
+                                const isEditingReply = editingNoteId === reply.id;
+                                const replyAuthor =
+                                  reply.sender === 'you'
+                                    ? 'you'
+                                    : reply.senderName || 'peer';
+                                const showReplyTo =
+                                  Boolean(reply.replyToAuthor) &&
+                                  reply.replyToAuthor !== parentAuthor &&
+                                  reply.replyToAuthor !== replyAuthor;
+
+                                return (
+                                  <li
+                                    key={reply.id}
+                                    className="py-2.5 first:pt-0.5 last:pb-0.5"
+                                  >
+                                    <div className="flex items-center justify-between gap-3 mb-1.5 font-mono text-[10px] tabular">
+                                      <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[#6b6b66]">
+                                        <ReplyIcon
+                                          className="w-3 h-3 text-[#141413]"
+                                          title={`Reply to ${reply.replyToAuthor || parentAuthor}`}
+                                        />
+                                        <span>{formatTimestamp(reply.createdAt)}</span>
+                                        <span>·</span>
+                                        <DeviceIcon
+                                          device={reply.device}
+                                          className="w-2.5 h-2.5"
+                                        />
+                                        <span className="text-[#141413]">{replyAuthor}</span>
+                                        {showReplyTo && (
+                                          <span className="text-[#6b6b66]">
+                                            → {reply.replyToAuthor}
+                                          </span>
+                                        )}
+                                        {queuedNoteIds.has(reply.id) && (
+                                          <span title="Saved in offline outbox — will auto-send when peer/signal returns">
+                                            · queued
+                                          </span>
+                                        )}
+                                        {reply.updatedAt && <span>· edited</span>}
+                                        {reply.pinned && (
+                                          <>
+                                            <span>·</span>
+                                            <span className="text-[#141413]">pinned</span>
+                                          </>
+                                        )}
+                                      </div>
+
+                                      <div className="flex items-center gap-2.5 text-[#141413] shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleStartReply(reply)}
+                                          className="text-[#6b6b66] hover:text-[#141413] hover:underline underline-offset-4 cursor-pointer"
+                                        >
+                                          reply
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleCopyNote(reply)}
+                                          className="underline underline-offset-4 hover:opacity-70 cursor-pointer"
+                                        >
+                                          {copiedNoteId === reply.id ? 'copied' : 'copy'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            isEditingReply
+                                              ? setEditingNoteId(null)
+                                              : handleStartEditNote(reply)
+                                          }
+                                          className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                                        >
+                                          {isEditingReply ? 'cancel' : 'edit'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleTogglePin(reply)}
+                                          className="hover:underline underline-offset-4 text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                                        >
+                                          {reply.pinned ? 'unpin' : 'pin'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteNote(reply.id)}
+                                          aria-label="Delete reply"
+                                          className="text-[#6b6b66] hover:text-[#141413] cursor-pointer px-0.5"
+                                        >
+                                          ×
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    {isEditingReply ? (
+                                      <div className="space-y-2">
+                                        <textarea
+                                          value={editNoteDraft}
+                                          onChange={(e) => setEditNoteDraft(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (
+                                              (e.ctrlKey || e.metaKey) &&
+                                              e.key === 'Enter'
+                                            ) {
+                                              e.preventDefault();
+                                              handleCommitEditNote(reply.id);
+                                            } else if (e.key === 'Escape') {
+                                              setEditingNoteId(null);
+                                            }
+                                          }}
+                                          rows={Math.min(
+                                            6,
+                                            Math.max(2, editNoteDraft.split('\n').length)
+                                          )}
+                                          autoFocus
+                                          className="w-full bg-transparent border border-[#141413] p-2 text-sm leading-relaxed text-[#141413] focus:outline-none resize-y"
+                                        />
+                                        <div className="flex items-center justify-end gap-3 font-mono text-[11px]">
+                                          <button
+                                            type="button"
+                                            onClick={() => setEditingNoteId(null)}
+                                            className="text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                                          >
+                                            cancel
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleCommitEditNote(reply.id)}
+                                            className="h-7 px-3 bg-[#141413] text-[#fcfcfb] cursor-pointer hover:bg-[#141413]/90"
+                                          >
+                                            save
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <NoteBody
+                                        text={reply.text}
+                                        onToggleChecklistLine={(lineIndex) =>
+                                          handleToggleChecklist(reply, lineIndex)
+                                        }
+                                      />
+                                    )}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+
+                          {isReplyingHere && replyTarget && (
+                            <div className="mt-2.5 border border-[#141413] bg-[#fcfcfb] p-2.5">
+                              <div className="flex items-center justify-between gap-2 mb-1.5 font-mono text-[10px] text-[#6b6b66]">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <ReplyIcon
+                                    className="w-2.5 h-2.5 text-[#141413]"
+                                    title="Replying to message"
+                                  />
+                                  <span>
+                                    replying to{' '}
+                                    <span className="text-[#141413]">
+                                      {replyTarget.replyToAuthor}
+                                    </span>
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReplyTarget(null);
+                                    setReplyDraft('');
+                                  }}
+                                  className="text-[#6b6b66] hover:text-[#141413] cursor-pointer"
+                                >
+                                  cancel
+                                </button>
+                              </div>
+                              <textarea
+                                value={replyDraft}
+                                onChange={(e) => setReplyDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (
+                                    (e.key === 'Enter' && !e.shiftKey) ||
+                                    ((e.ctrlKey || e.metaKey) && e.key === 'Enter')
+                                  ) {
+                                    e.preventDefault();
+                                    handleSendReply();
+                                  } else if (e.key === 'Escape') {
+                                    setReplyTarget(null);
+                                    setReplyDraft('');
+                                  }
+                                }}
+                                rows={2}
+                                autoFocus
+                                placeholder="write a submessage reply… (enter to send)"
+                                className="w-full bg-transparent resize-none text-sm leading-relaxed text-[#141413] placeholder:text-[#6b6b66] focus:outline-none"
+                              />
+                              <div className="mt-1.5 flex items-center justify-between gap-2">
+                                <span className="font-mono text-[10px] text-[#6b6b66]">
+                                  shift+enter for newline · esc to cancel
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={handleSendReply}
+                                  disabled={!replyDraft.trim()}
+                                  className="h-7 px-3.5 bg-[#141413] text-[#fcfcfb] font-mono text-[11px] cursor-pointer hover:bg-[#141413]/90 disabled:opacity-40 disabled:cursor-not-allowed"
+                                >
+                                  reply
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       )}
                     </li>
                   );
